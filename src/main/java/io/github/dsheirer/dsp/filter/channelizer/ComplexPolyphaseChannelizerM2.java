@@ -18,7 +18,8 @@
  */
 package io.github.dsheirer.dsp.filter.channelizer;
 
-import io.github.dsheirer.dsp.fft.MixedRadixComplexFFT;
+import io.github.dsheirer.dsp.fft.ComplexFFT;
+import io.github.dsheirer.dsp.fft.ComplexFFTFactory;
 import io.github.dsheirer.dsp.filter.FilterFactory;
 import io.github.dsheirer.dsp.filter.design.FilterDesignException;
 import io.github.dsheirer.sample.complex.InterleavedComplexSamples;
@@ -79,14 +80,16 @@ public class ComplexPolyphaseChannelizerM2 extends AbstractComplexPolyphaseChann
     private static final int MAXIMUM_QUEUED_BATCHES = 50;
 
     /**
-     * Maximum batch sample arrays held for reuse: the queued IFFT batches plus the batches queued for channel output.
+     * Maximum batch sample arrays held for reuse: the queued IFFT batches plus the batch being filled and the batch
+     * being transformed.  Channel output processors copy their channels from a batch instead of retaining it, so no
+     * other batches are held.
      */
-    private static final int MAXIMUM_POOLED_BATCHES = 2 * MAXIMUM_QUEUED_BATCHES;
+    private static final int MAXIMUM_POOLED_BATCHES = MAXIMUM_QUEUED_BATCHES + 2;
 
     //Sized to process 40 times per second
     private IFFTProcessorDispatcher mIFFTProcessorDispatcher = new IFFTProcessorDispatcher(25);
     //Allocation-free IFFT.  Only used by the IFFT processor dispatcher thread since it reuses a scratch buffer.
-    private MixedRadixComplexFFT mFFT;
+    private ComplexFFT mFFT;
     private ChannelDFT mChannelDFT;
     private float[] mInlineSamples;
     private float[] mInlineFilter;
@@ -454,7 +457,7 @@ public class ComplexPolyphaseChannelizerM2 extends AbstractComplexPolyphaseChann
     private void init(float[] coefficients)
     {
         int channelCount = getChannelCount();
-        mFFT = new MixedRadixComplexFFT(channelCount);
+        mFFT = ComplexFFTFactory.getComplexFFT(channelCount);
         mChannelDFT = ChannelDFTFactory.getChannelDFT(channelCount);
         int bufferLength = getSubChannelCount() * mTapsPerChannel;
         mSamplesPerBlock = channelCount; //Same as subChannelCount / 2
@@ -501,13 +504,8 @@ public class ComplexPolyphaseChannelizerM2 extends AbstractComplexPolyphaseChann
                     }
                     else
                     {
-                        int blockLength = batch.getBlockLength();
-
-                        for(int offset = 0; offset < samples.length; offset += blockLength)
-                        {
-                            //Rotate each of the channels to the correct phase using the IFFT
-                            mFFT.inverse(samples, offset, true);
-                        }
+                        //Rotate each of the channels to the correct phase using the IFFT of each block
+                        mFFT.inverse(samples, 0, samples.length / batch.getBlockLength(), true);
                     }
 
                     dispatch(batch);

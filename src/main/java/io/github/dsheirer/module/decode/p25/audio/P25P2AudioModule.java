@@ -1,6 +1,6 @@
 /*
  * *****************************************************************************
- * Copyright (C) 2014-2024 Dennis Sheirer
+ * Copyright (C) 2014-2026 Dennis Sheirer
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -41,7 +41,7 @@ import io.github.dsheirer.module.decode.p25.phase2.message.mac.MacMessage;
 import io.github.dsheirer.module.decode.p25.phase2.message.mac.structure.MacStructure;
 import io.github.dsheirer.module.decode.p25.phase2.message.mac.structure.PushToTalk;
 import io.github.dsheirer.module.decode.p25.phase2.timeslot.AbstractVoiceTimeslot;
-import io.github.dsheirer.preference.UserPreferences;
+import io.github.dsheirer.settings.Settings;
 import io.github.dsheirer.protocol.Protocol;
 import io.github.dsheirer.sample.Listener;
 import java.util.ArrayDeque;
@@ -49,6 +49,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import jmbe.frame.CorrectedAMBEFrame;
 import jmbe.iface.IAudioWithMetadata;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -65,9 +66,9 @@ public class P25P2AudioModule extends AmbeAudioModule implements IdentifierUpdat
     private boolean mEncryptedCall = false;
     private Listener<IMessage> mMessageListener;
 
-    public P25P2AudioModule(UserPreferences userPreferences, int timeslot, AliasList aliasList)
+    public P25P2AudioModule(Settings settings, int timeslot, AliasList aliasList)
     {
-        super(userPreferences, aliasList, timeslot);
+        super(settings, aliasList, timeslot);
     }
 
     @Override
@@ -120,7 +121,7 @@ public class P25P2AudioModule extends AmbeAudioModule implements IdentifierUpdat
                 {
                     if(!mEncryptedCall)
                     {
-                        processAudio(abstractVoiceTimeslot.getVoiceFrames(), message.getTimestamp());
+                        processAudio(abstractVoiceTimeslot, message.getTimestamp());
                     }
                 }
                 else
@@ -175,22 +176,28 @@ public class P25P2AudioModule extends AmbeAudioModule implements IdentifierUpdat
 
     /**
      * Process the audio voice frames
-     * @param voiceFrames to process
+     * @param timeslot containing the voice frames to process
      * @param timestamp of the carrier message
      */
-    private void processAudio(List<BinaryMessage> voiceFrames, long timestamp)
+    private void processAudio(AbstractVoiceTimeslot timeslot, long timestamp)
     {
         if(hasAudioCodec())
         {
-            for(BinaryMessage voiceFrame: voiceFrames)
+            List<BinaryMessage> voiceFrames = timeslot.getVoiceFrames();
+
+            //Frames are error corrected for the voice quality measure.  A JMBE library (version 3+) also synthesizes
+            //audio from the corrected frames.
+            List<CorrectedAMBEFrame> correctedFrames = timeslot.getCorrectedVoiceFrames();
+
+            for(int x = 0; x < voiceFrames.size(); x++)
             {
-                byte[] voiceFrameBytes = voiceFrame.getBytes();
+                byte[] voiceFrameBytes = voiceFrames.get(x).getBytes();
 
                 try
                 {
-                    IAudioWithMetadata audioWithMetadata = getAudioCodec().getAudioWithMetadata(voiceFrameBytes);
+                    IAudioWithMetadata audioWithMetadata = getAudioWithMetadata(voiceFrameBytes, correctedFrames.get(x));
                     addAudio(audioWithMetadata.getAudio());
-                    addVoiceFrameErrors(MbeFrameErrors.ambe(voiceFrameBytes));
+                    addVoiceFrameErrors(correctedFrames.get(x).getErrors()[0]);
                     processMetadata(audioWithMetadata, timestamp);
                 }
                 catch(Exception e)

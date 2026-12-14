@@ -18,7 +18,7 @@
  */
 package io.github.dsheirer.source.tuner;
 
-import io.github.dsheirer.preference.source.ChannelizerType;
+import io.github.dsheirer.settings.source.ChannelizerType;
 import io.github.dsheirer.sample.Broadcaster;
 import io.github.dsheirer.sample.Listener;
 import io.github.dsheirer.source.ISourceEventProcessor;
@@ -27,6 +27,7 @@ import io.github.dsheirer.source.SourceException;
 import io.github.dsheirer.source.tuner.TunerEvent.Event;
 import io.github.dsheirer.source.tuner.manager.ChannelSourceManager;
 import io.github.dsheirer.source.tuner.manager.HeterodyneChannelSourceManager;
+import io.github.dsheirer.source.tuner.manager.OverlapSaveChannelSourceManager;
 import io.github.dsheirer.source.tuner.manager.PolyphaseChannelSourceManager;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
@@ -71,6 +72,10 @@ public abstract class Tuner implements ISourceEventProcessor, ITunerErrorListene
         else if(channelizerType == ChannelizerType.HETERODYNE)
         {
             setChannelSourceManager(new HeterodyneChannelSourceManager(mTunerController));
+        }
+        else if(channelizerType == ChannelizerType.FAST_CONVOLUTION)
+        {
+            setChannelSourceManager(new OverlapSaveChannelSourceManager(mTunerController));
         }
         else
         {
@@ -282,6 +287,15 @@ public abstract class Tuner implements ISourceEventProcessor, ITunerErrorListene
     public void removeTunerEventListener(Listener<TunerEvent> listener)
     {
         mTunerEventBroadcaster.removeListener(listener);
+    }
+
+    /**
+     * Tells the listeners, such as an open tuner editor, that the tuner configuration was changed elsewhere (the web
+     * API), so they reload it.
+     */
+    public void notifyConfigurationChanged()
+    {
+        broadcast(new TunerEvent(this, TunerEvent.Event.UPDATE_CONFIGURATION));
     }
 
     /**

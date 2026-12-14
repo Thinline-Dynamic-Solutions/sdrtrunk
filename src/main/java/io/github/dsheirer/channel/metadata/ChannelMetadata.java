@@ -49,6 +49,7 @@ public class ChannelMetadata implements Listener<IdentifierUpdateNotification>, 
 {
     private final static Logger mLog = LoggerFactory.getLogger(ChannelMetadata.class);
 
+    private AliasListConfigurationIdentifier mAliasListConfigurationIdentifier;
     private SystemConfigurationIdentifier mSystemConfigurationIdentifier;
     private SiteConfigurationIdentifier mSiteConfigurationIdentifier;
     private ChannelNameConfigurationIdentifier mChannelNameConfigurationIdentifier;
@@ -57,6 +58,7 @@ public class ChannelMetadata implements Listener<IdentifierUpdateNotification>, 
     private DecoderLogicalChannelNameIdentifier mDecoderLogicalChannelNameIdentifier;
     private DecoderTypeConfigurationIdentifier mDecoderTypeConfigurationIdentifier;
     private Identifier mFromIdentifier;
+    private Identifier mAnyRadioIdentifier;
     private List<Alias> mFromIdentifierAliases;
     private Identifier mTalkerAliasIdentifier;
     private Identifier mToIdentifier;
@@ -111,6 +113,18 @@ public class ChannelMetadata implements Listener<IdentifierUpdateNotification>, 
     }
 
     /**
+     * Clears the channel signal level when the measurement is turned off.
+     */
+    public void clearSignalLevel()
+    {
+        if(mSignalLevel != null)
+        {
+            mSignalLevel = null;
+            broadcastUpdate(ChannelMetadataField.SIGNAL_LEVEL);
+        }
+    }
+
+    /**
      * Creates a textual description of this channel metadata.
      */
     public String getDescription()
@@ -149,6 +163,19 @@ public class ChannelMetadata implements Listener<IdentifierUpdateNotification>, 
     public Listener<IdentifierUpdateNotification> getIdentifierUpdateListener()
     {
         return this;
+    }
+
+    /**
+     * Alias list configuration identifier
+     */
+    public AliasListConfigurationIdentifier getAliasListConfigurationIdentifier()
+    {
+        return mAliasListConfigurationIdentifier;
+    }
+
+    public boolean hasAliasListConfigurationIdentifier()
+    {
+        return mAliasListConfigurationIdentifier != null;
     }
 
     /**
@@ -346,6 +373,15 @@ public class ChannelMetadata implements Listener<IdentifierUpdateNotification>, 
                 switch(identifier.getForm())
                 {
                     case ALIAS_LIST:
+                        if(identifier instanceof AliasListConfigurationIdentifier && (update.isAdd() || update.isSilentAdd()))
+                        {
+                            mAliasListConfigurationIdentifier = (AliasListConfigurationIdentifier)identifier;
+                        }
+                        else
+                        {
+                            mAliasListConfigurationIdentifier = null;
+                        }
+
                         if(update.isAdd())
                         {
                             mAliasList = mAliasModel.getAliasList((AliasListConfigurationIdentifier)identifier);
@@ -355,13 +391,16 @@ public class ChannelMetadata implements Listener<IdentifierUpdateNotification>, 
                                 if(mToIdentifier != null)
                                 {
                                     mToIdentifierAliases = mAliasList.getAliases(mToIdentifier);
+                                    broadcastUpdate(ChannelMetadataField.USER_TO);
                                 }
                                 if(mFromIdentifier != null)
                                 {
                                     mFromIdentifierAliases = mAliasList.getAliases(mFromIdentifier);
+                                    broadcastUpdate(ChannelMetadataField.USER_FROM);
                                 }
                             }
                         }
+                        broadcastUpdate(ChannelMetadataField.CONFIGURATION_ALIAS_LIST);
                         break;
                     case CHANNEL:
                         if(identifier instanceof ChannelNameConfigurationIdentifier && (update.isAdd() || update.isSilentAdd()))
@@ -456,7 +495,8 @@ public class ChannelMetadata implements Listener<IdentifierUpdateNotification>, 
                     }
                     else
                     {
-                        mFromIdentifier = update.isAdd() ? identifier : null;
+                        //Without a FROM radio, a radio with role ANY (eg telephone interconnect) shows as FROM
+                        mFromIdentifier = update.isAdd() ? identifier : mAnyRadioIdentifier;
 
                         if(mAliasList != null && mFromIdentifier != null)
                         {
@@ -469,6 +509,50 @@ public class ChannelMetadata implements Listener<IdentifierUpdateNotification>, 
                     }
 
                     broadcastUpdate(ChannelMetadataField.USER_FROM);
+                }
+                //A radio whose role isn't known (eg telephone interconnect "Source/Target Address") shows as FROM
+                //when there is no FROM radio.
+                else if(identifier.getRole() == Role.ANY && identifier.getForm() == Form.RADIO)
+                {
+                    boolean changed = false;
+
+                    if(update.isAdd())
+                    {
+                        mAnyRadioIdentifier = identifier;
+
+                        if(mFromIdentifier == null || mFromIdentifier.getRole() == Role.ANY)
+                        {
+                            mFromIdentifier = identifier;
+                            changed = true;
+                        }
+                    }
+                    else if(update.isRemove())
+                    {
+                        if(identifier.equals(mAnyRadioIdentifier))
+                        {
+                            mAnyRadioIdentifier = null;
+                        }
+
+                        if(identifier.equals(mFromIdentifier))
+                        {
+                            mFromIdentifier = null;
+                            changed = true;
+                        }
+                    }
+
+                    if(changed)
+                    {
+                        if(mAliasList != null && mFromIdentifier != null)
+                        {
+                            mFromIdentifierAliases = mAliasList.getAliases(mFromIdentifier);
+                        }
+                        else
+                        {
+                            mFromIdentifierAliases = Collections.EMPTY_LIST;
+                        }
+
+                        broadcastUpdate(ChannelMetadataField.USER_FROM);
+                    }
                 }
                 else if(identifier.getRole() == Role.TO)
                 {

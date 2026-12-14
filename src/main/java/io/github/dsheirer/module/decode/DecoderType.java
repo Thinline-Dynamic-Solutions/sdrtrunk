@@ -29,21 +29,28 @@ public enum DecoderType
     //Primary Decoders
     AM("AM", "AM", Protocol.UNKNOWN),
     DMR("DMR", "DMR", Protocol.DMR),
+    DPMR("dPMR", "dPMR", Protocol.DPMR),
     LTR("LTR", "LTR", Protocol.LTR),
     LTR_NET("LTR-Net", "LTR-Net", Protocol.LTR_NET),
     MPT1327("MPT1327", "MPT1327", Protocol.MPT1327),
     NBFM("NBFM", "NBFM", Protocol.NBFM),
     NXDN("NXDN", "NXDN", Protocol.NXDN),
     PASSPORT("Passport", "Passport", Protocol.PASSPORT),
+    TETRA("TETRA", "TETRA", Protocol.TETRA),
+    YSF("Yaesu System Fusion (YSF)", "YSF", Protocol.YSF),
     P25_PHASE1("P25 Phase 1", "P25-1", Protocol.APCO25),
     P25_PHASE2("P25 Phase 2", "P25-2", Protocol.APCO25_PHASE2),
+    EDACS("EDACS Extended Addressing", "EDACS EA", Protocol.EDACS),
+    MOTOROLA_TYPE_II("Motorola Type II", "Moto T2", Protocol.MOTOROLA_TYPE_II),
 
     //Auxiliary Decoders
     DCS("Digital Coded Squelch (DCS)", "DCS", Protocol.DCS),
     CTCSS("Continuous Tone Squelch", "CTCSS", Protocol.CTCSS),
+    CW_ID("Morse Code ID (CW)", "CW ID", Protocol.CW),
     FLEETSYNC2("Fleetsync II", "Fleetsync2", Protocol.FLEETSYNC),
     LJ_1200("LJ1200 173.075", "LJ1200", Protocol.LOJACK),
     MDC1200("MDC1200", "MDC1200", Protocol.MDC1200),
+    PAGER("Pager (POCSAG/FLEX)", "Pager", Protocol.UNKNOWN),
     TAIT_1200("Tait 1200", "Tait 1200", Protocol.TAIT1200);
 
     private final String mDisplayString;
@@ -60,23 +67,31 @@ public enum DecoderType
     /**
      * Primary decoders that operate on I/Q sample streams
      */
-    public static final EnumSet<DecoderType> PRIMARY_DECODERS = EnumSet.of(AM, DMR, LTR, LTR_NET, MPT1327, NBFM, NXDN,
-            P25_PHASE1, P25_PHASE2, PASSPORT);
+    public static final EnumSet<DecoderType> PRIMARY_DECODERS = EnumSet.of(AM, DMR, DPMR, LTR, LTR_NET, MPT1327, NBFM, NXDN,
+            P25_PHASE1, P25_PHASE2, EDACS, MOTOROLA_TYPE_II, PASSPORT, TETRA, YSF);
 
     /**
      * Auxiliary decoders that operate on in-band signalling in the decoded audio channel
      */
-    public static final EnumSet<DecoderType> AUX_DECODERS = EnumSet.of(DCS, FLEETSYNC2, LJ_1200, MDC1200, TAIT_1200);
+    public static final EnumSet<DecoderType> AUX_DECODERS = EnumSet.of(CW_ID, DCS, FLEETSYNC2, LJ_1200, MDC1200,
+        PAGER, TAIT_1200);
 
     /**
      * Decoders that produce a (recordable) bitstream
      */
-    public static final EnumSet<DecoderType> BITSTREAM_DECODERS = EnumSet.of(DMR, MPT1327, NXDN, P25_PHASE1, P25_PHASE2);
+    public static final EnumSet<DecoderType> BITSTREAM_DECODERS = EnumSet.of(DMR, DPMR, EDACS, MOTOROLA_TYPE_II, MPT1327,
+            NXDN, P25_PHASE1, P25_PHASE2, TETRA, YSF);
 
     /**
      * Decoders that produce (recordable) MBE audio codec frames
      */
-    public static final EnumSet<DecoderType> MBE_AUDIO_CODEC_DECODERS = EnumSet.of(DMR, NXDN, P25_PHASE1, P25_PHASE2);
+    public static final EnumSet<DecoderType> MBE_AUDIO_CODEC_DECODERS = EnumSet.of(DMR, DPMR, EDACS, NXDN, P25_PHASE1,
+            P25_PHASE2);
+
+    /**
+     * Decoders that produce talker aliases
+     */
+    public static final EnumSet<DecoderType> TALKER_ALIAS_DECODERS = EnumSet.of(DMR, NXDN, P25_PHASE1, P25_PHASE2);
 
     public Protocol getProtocol()
     {
@@ -113,5 +128,13 @@ public enum DecoderType
     public boolean providesMBEAudioFrames()
     {
         return MBE_AUDIO_CODEC_DECODERS.contains(this);
+    }
+
+    /**
+     * Indicates if the decoder type produces talker aliases
+     */
+    public boolean providesTalkerAlias()
+    {
+        return TALKER_ALIAS_DECODERS.contains(this);
     }
 }

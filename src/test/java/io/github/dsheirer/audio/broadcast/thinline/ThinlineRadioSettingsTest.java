@@ -94,13 +94,13 @@ public class ThinlineRadioSettingsTest
     @Test
     public void preferencePagesDescribe() throws Exception
     {
-        io.github.dsheirer.preference.UserPreferences preferences = new io.github.dsheirer.preference.UserPreferences();
-        for(java.lang.reflect.Method method: preferences.getClass().getMethods())
+        io.github.dsheirer.settings.Settings settings = new io.github.dsheirer.settings.Settings();
+        for(java.lang.reflect.Method method: settings.getClass().getMethods())
         {
             if(method.getParameterCount() == 0 &&
-                io.github.dsheirer.preference.Preference.class.isAssignableFrom(method.getReturnType()))
+                io.github.dsheirer.settings.AbstractSettings.class.isAssignableFrom(method.getReturnType()))
             {
-                Object preference = method.invoke(preferences);
+                Object preference = method.invoke(settings);
                 ArrayNode fields = ThinlineRadioSettings.describe(preference, Set.of(), Set.of("password"), true);
                 fields.forEach(field -> assertFalse(field.path("name").asText().toLowerCase().contains("password"),
                     preference.getClass().getSimpleName() + " described a password field"));

@@ -20,10 +20,14 @@
 package io.github.dsheirer.module.decode.event;
 
 import io.github.dsheirer.channel.IChannelDescriptor;
+import io.github.dsheirer.health.CallOutcome;
+import io.github.dsheirer.health.CallTally;
 import io.github.dsheirer.identifier.Form;
 import io.github.dsheirer.identifier.Identifier;
+import io.github.dsheirer.identifier.IdentifierClass;
 import io.github.dsheirer.identifier.IdentifierCollection;
 import io.github.dsheirer.identifier.MutableIdentifierCollection;
+import io.github.dsheirer.identifier.Role;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -39,6 +43,7 @@ public abstract class ChannelEventTracker<T extends DecodeEvent>
     private boolean mStarted = false;
     private boolean mComplete = false;
     private final T mEvent;
+    private CallOutcome mCallOutcome;
 
     /**
      * Constructs an instance
@@ -132,7 +137,22 @@ public abstract class ChannelEventTracker<T extends DecodeEvent>
     {
         Identifier currentTO = getEvent().getIdentifierCollection().getToIdentifier();
         Identifier nextTO = toCompare.getToIdentifier();
-        return currentTO != null && currentTO.equals(nextTO) && !isStale(timestamp);
+        return currentTO != null && currentTO.equals(nextTO) && !isDifferentAnyRadio(toCompare) && !isStale(timestamp);
+    }
+
+    /**
+     * Indicates if the tracked event and the identifier collection argument each have a radio with role ANY and the
+     * two radios are different.  A telephone interconnect call carries the radio as the "Source/Target Address" (role
+     * ANY) and the same TO identifier for every call, so the radio is what tells one interconnect call from another.
+     *
+     * @param toCompare against the current event's role ANY radio
+     * @return true if both have a role ANY radio and they are different
+     */
+    private boolean isDifferentAnyRadio(IdentifierCollection toCompare)
+    {
+        Identifier current = getEvent().getIdentifierCollection().getIdentifier(IdentifierClass.USER, Form.RADIO, Role.ANY);
+        Identifier next = toCompare.getIdentifier(IdentifierClass.USER, Form.RADIO, Role.ANY);
+        return current != null && next != null && !current.equals(next);
     }
 
     /**
@@ -149,7 +169,22 @@ public abstract class ChannelEventTracker<T extends DecodeEvent>
         }
 
         Identifier fromCurrent = getEvent().getIdentifierCollection().getFromIdentifier();
-        return fromCurrent != null && !fromCurrent.equals(fromToCompare);
+        return fromCurrent != null && !isSameTalker(fromCurrent, fromToCompare);
+    }
+
+    /**
+     * Indicates if the two FROM identifiers are the same talker.  A radio with role ANY (eg a telephone interconnect
+     * call's "Source/Target Address") is the same talker as the same radio with role FROM.
+     */
+    private static boolean isSameTalker(Identifier a, Identifier b)
+    {
+        if(a.equals(b))
+        {
+            return true;
+        }
+
+        return b != null && a.getForm() == Form.RADIO && b.getForm() == Form.RADIO &&
+            (a.getRole() == Role.ANY || b.getRole() == Role.ANY) && a.getValue().equals(b.getValue());
     }
 
 
@@ -168,7 +203,7 @@ public abstract class ChannelEventTracker<T extends DecodeEvent>
             Identifier currentTO = getEvent().getIdentifierCollection().getToIdentifier();
             Identifier nextTO = toCompareIC.getToIdentifier();
 
-            if(currentTO != null && currentTO.equals(nextTO))
+            if(currentTO != null && currentTO.equals(nextTO) && !isDifferentAnyRadio(toCompareIC))
             {
                 Identifier existingFROM = getEvent().getIdentifierCollection().getFromIdentifier();
 
@@ -190,7 +225,7 @@ public abstract class ChannelEventTracker<T extends DecodeEvent>
                     return true;
                 }
 
-                return existingFROM.equals(nextFROM);
+                return isSameTalker(existingFROM, nextFROM);
             }
         }
 
@@ -335,6 +370,30 @@ public abstract class ChannelEventTracker<T extends DecodeEvent>
         if(channelDescriptor != null && getEvent().getChannelDescriptor() == null)
         {
             getEvent().setChannelDescriptor(channelDescriptor);
+        }
+    }
+
+    /**
+     * What became of this call so far, for node health reports, or null when it isn't counted.
+     */
+    public CallOutcome getCallOutcome()
+    {
+        return mCallOutcome;
+    }
+
+    /**
+     * Counts this call in a control channel's call totals (node health reports), as it stands now: the first time
+     * as a call started, and each time after as a change of outcome, so the call is counted once, by what finally
+     * became of it.
+     * @param tally of the control channel, or null to do nothing
+     * @param outcome of the call now
+     */
+    public void tally(CallTally tally, CallOutcome outcome)
+    {
+        if(tally != null && outcome != null && outcome != mCallOutcome)
+        {
+            tally.count(mCallOutcome, outcome);
+            mCallOutcome = outcome;
         }
     }
 }

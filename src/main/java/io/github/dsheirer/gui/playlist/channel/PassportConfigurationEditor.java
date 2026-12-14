@@ -19,6 +19,7 @@
 
 package io.github.dsheirer.gui.playlist.channel;
 
+import io.github.dsheirer.gui.control.AccessibilityUtil;
 import io.github.dsheirer.gui.playlist.decoder.AuxDecoderConfigurationEditor;
 import io.github.dsheirer.gui.playlist.eventlog.EventLogConfigurationEditor;
 import io.github.dsheirer.gui.playlist.record.RecordConfigurationEditor;
@@ -31,16 +32,18 @@ import io.github.dsheirer.module.decode.passport.DecodeConfigPassport;
 import io.github.dsheirer.module.log.EventLogType;
 import io.github.dsheirer.module.log.config.EventLogConfiguration;
 import io.github.dsheirer.playlist.PlaylistManager;
-import io.github.dsheirer.preference.UserPreferences;
+import io.github.dsheirer.settings.Settings;
 import io.github.dsheirer.record.RecorderType;
 import io.github.dsheirer.record.config.RecordConfiguration;
 import io.github.dsheirer.source.config.SourceConfiguration;
 import io.github.dsheirer.source.tuner.manager.TunerManager;
 import java.util.ArrayList;
 import java.util.List;
+import javafx.geometry.HPos;
 import javafx.geometry.Insets;
 import javafx.scene.control.Label;
 import javafx.scene.control.TitledPane;
+import javafx.scene.layout.GridPane;
 import javafx.scene.layout.VBox;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -53,6 +56,7 @@ public class PassportConfigurationEditor extends ChannelConfigurationEditor
     private final static Logger mLog = LoggerFactory.getLogger(PassportConfigurationEditor.class);
     private TitledPane mAuxDecoderPane;
     private TitledPane mDecoderPane;
+    private FMChannelBandwidthButton mBandwidthButton;
     private TitledPane mEventLogPane;
     private TitledPane mRecordPane;
     private TitledPane mSourcePane;
@@ -64,12 +68,12 @@ public class PassportConfigurationEditor extends ChannelConfigurationEditor
     /**
      * Constructs an instance
      * @param playlistManager
-     * @param userPreferences
+     * @param settings
      */
     public PassportConfigurationEditor(PlaylistManager playlistManager, TunerManager tunerManager,
-                                       UserPreferences userPreferences, IFilterProcessor filterProcessor)
+                                       Settings settings, IFilterProcessor filterProcessor)
     {
-        super(playlistManager, tunerManager, userPreferences, filterProcessor);
+        super(playlistManager, tunerManager, settings, filterProcessor);
         getTitledPanesBox().getChildren().add(getSourcePane());
         getTitledPanesBox().getChildren().add(getDecoderPane());
         getTitledPanesBox().getChildren().add(getAuxDecoderPane());
@@ -101,10 +105,40 @@ public class PassportConfigurationEditor extends ChannelConfigurationEditor
             mDecoderPane = new TitledPane();
             mDecoderPane.setText("Decoder: Passport");
             mDecoderPane.setExpanded(false);
-            mDecoderPane.setDisable(true);
+            mDecoderPane.expandedProperty().addListener((observable, oldValue, newValue) -> {
+                if(newValue)
+                {
+                    getBandwidthButton().reselect();
+                }
+            });
+
+            GridPane gridPane = new GridPane();
+            gridPane.setPadding(new Insets(10,10,10,10));
+            gridPane.setHgap(10);
+
+            Label bandwidthLabel = new Label("Channel Bandwidth");
+            AccessibilityUtil.labelGroup(bandwidthLabel, getBandwidthButton());
+            GridPane.setHalignment(bandwidthLabel, HPos.LEFT);
+            GridPane.setConstraints(bandwidthLabel, 0, 0);
+            gridPane.getChildren().add(bandwidthLabel);
+
+            GridPane.setConstraints(getBandwidthButton(), 1, 0);
+            gridPane.getChildren().add(getBandwidthButton());
+
+            mDecoderPane.setContent(gridPane);
         }
 
         return mDecoderPane;
+    }
+
+    private FMChannelBandwidthButton getBandwidthButton()
+    {
+        if(mBandwidthButton == null)
+        {
+            mBandwidthButton = new FMChannelBandwidthButton(modifiedProperty());
+        }
+
+        return mBandwidthButton;
     }
 
     private TitledPane getEventLogPane()
@@ -212,15 +246,26 @@ public class PassportConfigurationEditor extends ChannelConfigurationEditor
     @Override
     protected void setDecoderConfiguration(DecodeConfiguration config)
     {
+        getBandwidthButton().setDisable(config == null);
+        getBandwidthButton().setBandwidth(config instanceof DecodeConfigPassport passport ? passport.getBandwidth() : null);
     }
 
     @Override
     protected void saveDecoderConfiguration()
     {
-        if(!(getItem().getDecodeConfiguration() instanceof DecodeConfigPassport))
+        DecodeConfigPassport config;
+
+        if(getItem().getDecodeConfiguration() instanceof DecodeConfigPassport passport)
         {
-            getItem().setDecodeConfiguration(new DecodeConfigPassport());
+            config = passport;
         }
+        else
+        {
+            config = new DecodeConfigPassport();
+        }
+
+        config.setBandwidth(getBandwidthButton().getBandwidth());
+        getItem().setDecodeConfiguration(config);
     }
 
     @Override

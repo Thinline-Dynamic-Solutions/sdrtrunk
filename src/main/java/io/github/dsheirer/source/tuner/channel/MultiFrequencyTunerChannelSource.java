@@ -89,6 +89,16 @@ public class MultiFrequencyTunerChannelSource extends TunerChannelSource
     }
 
     /**
+     * Noise density near the current frequency's tuner channel source.
+     */
+    @Override
+    public double getNoiseDensity()
+    {
+        TunerChannelSource source = mTunerChannelSource;
+        return source != null ? source.getNoiseDensity() : Double.NaN;
+    }
+
+    /**
      * Applies the channel decoder requested frequency correction.
      * @param correction requested by the downstream processors.
      */
@@ -104,6 +114,15 @@ public class MultiFrequencyTunerChannelSource extends TunerChannelSource
      */
     private void rotate()
     {
+        TunerChannelSource current = mTunerChannelSource;
+
+        //The tuner holds rotation while its gain optimizer measures this channel, whose decoder can lose sync at low
+        //gain steps
+        if(current != null && current.isChannelRotationHeld())
+        {
+            return;
+        }
+
         if(mChangingChannels.compareAndSet(false, true))
         {
             long frequency = getNextFrequency();
@@ -141,7 +160,7 @@ public class MultiFrequencyTunerChannelSource extends TunerChannelSource
     {
         if(mStarted)
         {
-            Source source = mTunerManager.getSource(nextChannel, mChannelSpecification, mPreferredTuner, mThreadName);
+            Source source = getSource(nextChannel);
 
             if(source instanceof TunerChannelSource)
             {
@@ -149,6 +168,15 @@ public class MultiFrequencyTunerChannelSource extends TunerChannelSource
                 mTunerChannelSource.setSourceEventListener(mConsumerSourceEventAdapter);
                 mTunerChannelSource.setListener(mComplexSamplesListener);
                 mTunerChannelSource.addHeartbeatListener(mHeartbeatListener);
+
+                //The next source can come from a tuner with a different channel sample rate, and the processing chain
+                //sends the rate only at startup, so tell the consumer before the samples start.  The consumer isn't
+                //thread safe, so don't overlap a delivery still in progress from the outgoing source.  Not channel
+                //filtered, to match isChannelFiltered().
+                SourceEvent sampleRateChange = SourceEvent.sampleRateChange(mTunerChannelSource.getSampleRate(),
+                    false, "Frequency Rotation");
+                mComplexSamplesListener.runExclusively(() -> broadcastConsumerSourceEvent(sampleRateChange));
+
                 mTunerChannelSource.start();
                 mTunerChannel = nextChannel;
                 mChangingChannels.set(false);
@@ -164,6 +192,16 @@ public class MultiFrequencyTunerChannelSource extends TunerChannelSource
                 ThreadPool.SCHEDULED.schedule(() -> getNextSource(getTunerChannel(getNextFrequency())), 500, TimeUnit.MILLISECONDS);
             }
         }
+    }
+
+    /**
+     * Obtains a tuner channel source for the channel from the tuner manager.
+     * @param tunerChannel to source
+     * @return source, or null if no tuner can provide the channel
+     */
+    Source getSource(TunerChannel tunerChannel)
+    {
+        return mTunerManager.getSource(tunerChannel, mChannelSpecification, mPreferredTuner, mThreadName);
     }
 
     @Override
@@ -322,6 +360,17 @@ public class MultiFrequencyTunerChannelSource extends TunerChannelSource
         }
 
         return 0;
+    }
+
+    /**
+     * Always false, even when the current tuner channel source applies the channel filter.  A frequency rotation
+     * replaces the source with one that may not filter, so the consumer keeps its own filter, and the sample rate
+     * change sent on each rotation is unfiltered too.
+     */
+    @Override
+    public boolean isChannelFiltered()
+    {
+        return false;
     }
 
     /**

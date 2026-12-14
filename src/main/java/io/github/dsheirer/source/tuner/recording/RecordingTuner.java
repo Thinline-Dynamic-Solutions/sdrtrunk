@@ -18,14 +18,15 @@
  */
 package io.github.dsheirer.source.tuner.recording;
 
-import io.github.dsheirer.preference.UserPreferences;
-import io.github.dsheirer.preference.source.ChannelizerType;
+import io.github.dsheirer.settings.Settings;
+import io.github.dsheirer.settings.source.ChannelizerType;
 import io.github.dsheirer.source.SourceException;
 import io.github.dsheirer.source.tuner.ITunerErrorListener;
 import io.github.dsheirer.source.tuner.Tuner;
 import io.github.dsheirer.source.tuner.TunerClass;
 import io.github.dsheirer.source.tuner.TunerType;
 import io.github.dsheirer.source.tuner.manager.HeterodyneChannelSourceManager;
+import io.github.dsheirer.source.tuner.manager.OverlapSaveChannelSourceManager;
 import io.github.dsheirer.source.tuner.manager.PassThroughSourceManager;
 import io.github.dsheirer.source.tuner.manager.PolyphaseChannelSourceManager;
 import org.slf4j.Logger;
@@ -39,14 +40,14 @@ public class RecordingTuner extends Tuner
     private final static Logger mLog = LoggerFactory.getLogger(RecordingTuner.class);
     private static int mInstanceCounter = 1;
     private final int mInstanceID = mInstanceCounter++;
-    private UserPreferences mUserPreferences;
+    private Settings mSettings;
 
-    public RecordingTuner(UserPreferences userPreferences, ITunerErrorListener tunerErrorListener,
+    public RecordingTuner(Settings settings, ITunerErrorListener tunerErrorListener,
                           RecordingTunerConfiguration config)
     {
         super(new RecordingTunerController(tunerErrorListener, config.getPath(), config.getFrequency()), tunerErrorListener);
 
-        mUserPreferences = userPreferences;
+        mSettings = settings;
     }
 
     @Override
@@ -59,7 +60,7 @@ public class RecordingTuner extends Tuner
         }
         else
         {
-            ChannelizerType channelizerType = mUserPreferences.getTunerPreference().getChannelizerType();
+            ChannelizerType channelizerType = mSettings.getTunerSettings().getChannelizerType();
 
             if(channelizerType == ChannelizerType.POLYPHASE)
             {
@@ -68,6 +69,10 @@ public class RecordingTuner extends Tuner
             else if(channelizerType == ChannelizerType.HETERODYNE)
             {
                 setChannelSourceManager(new HeterodyneChannelSourceManager(getTunerController()));
+            }
+            else if(channelizerType == ChannelizerType.FAST_CONVOLUTION)
+            {
+                setChannelSourceManager(new OverlapSaveChannelSourceManager(getTunerController()));
             }
             else
             {

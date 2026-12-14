@@ -18,6 +18,7 @@
  */
 package io.github.dsheirer.module.decode.dmr;
 
+import io.github.dsheirer.module.decode.event.ActivitySummary;
 import com.google.common.eventbus.Subscribe;
 import io.github.dsheirer.channel.state.ChangeChannelTimeoutEvent;
 import io.github.dsheirer.channel.state.DecoderStateEvent.Event;
@@ -78,9 +79,10 @@ import io.github.dsheirer.module.decode.dmr.message.data.lc.full.UnitToUnitVoice
 import io.github.dsheirer.module.decode.dmr.message.data.lc.full.hytera.HyteraGroupVoiceChannelUser;
 import io.github.dsheirer.module.decode.dmr.message.data.lc.full.hytera.HyteraUnitToUnitVoiceChannelUser;
 import io.github.dsheirer.module.decode.dmr.message.data.lc.full.motorola.CapacityMaxVoiceChannelUser;
-import io.github.dsheirer.module.decode.dmr.message.data.lc.full.motorola.CapacityPlusEncryptedVoiceChannelUser;
+import io.github.dsheirer.module.decode.dmr.message.data.lc.full.motorola.MotorolaRasGroupVoiceChannelUser;
 import io.github.dsheirer.module.decode.dmr.message.data.lc.full.motorola.CapacityPlusWideAreaVoiceChannelUser;
 import io.github.dsheirer.module.decode.dmr.message.data.lc.full.motorola.MotorolaGroupVoiceChannelUser;
+import io.github.dsheirer.module.decode.dmr.message.data.lc.full.motorola.MotorolaUnitToUnitVoiceChannelUser;
 import io.github.dsheirer.module.decode.dmr.message.data.lc.shorty.CapacityPlusRestChannel;
 import io.github.dsheirer.module.decode.dmr.message.data.packet.DMRPacketMessage;
 import io.github.dsheirer.module.decode.dmr.message.data.packet.UDTShortMessageService;
@@ -108,7 +110,7 @@ import io.github.dsheirer.source.tuner.channel.rotation.AddChannelRotationActive
 import io.github.dsheirer.util.PacketUtil;
 import java.util.List;
 import java.util.Map;
-import org.jdesktop.swingx.mapviewer.GeoPosition;
+import io.github.dsheirer.map.GeoPosition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -133,6 +135,7 @@ public class DMRDecoderState extends TimeslotDecoderState
     private final TalkerAliasTracker mTalkerAliasTracker = new TalkerAliasTracker(getIdentifierCollection(),
             this::getTalkerAliasManager, TalkerAliasTracker.BetweenCalls.PREVIOUS_TALKER);
     private boolean mIgnoreCRCChecksums;
+    private DMRColorCodeGate mColorCodeGate = new DMRColorCodeGate(null);
     private DMRDecoderState mSisterDecoderState;
 
     /**
@@ -158,6 +161,7 @@ public class DMRDecoderState extends TimeslotDecoderState
         if(channel.getDecodeConfiguration() instanceof DecodeConfigDMR config)
         {
             mIgnoreCRCChecksums = config.getIgnoreCRCChecksums();
+            mColorCodeGate = new DMRColorCodeGate(config.getColorCodeFilter());
         }
     }
 
@@ -302,6 +306,12 @@ public class DMRDecoderState extends TimeslotDecoderState
     {
         if(message.getTimeslot() == getTimeslot())
         {
+            //Color code filter: drop bursts from co-channel transmitters with a non-matching color code
+            if(!mColorCodeGate.passes(message))
+            {
+                return;
+            }
+
             if(message instanceof VoiceMessage voice)
             {
                 if(isValid(voice))
@@ -334,8 +344,11 @@ public class DMRDecoderState extends TimeslotDecoderState
                 broadcast(new DecoderStateEvent(this, Event.CONTINUATION, State.ACTIVE, getTimeslot()));
             }
         }
-        //SLCO messages on timeslot 0 to catch capacity plus rest channel events
-        else if(isValid(message) && message.getTimeslot() == 0 && message instanceof LCMessage lcMessage)
+        //SLCO messages on timeslot 0 to catch capacity plus rest channel events.  The CACH carries no color code, so
+        //apply the color code filter's decision for this timeslot's most recent bursts: a rest channel SLCO from a
+        //co-channel site with a different color code shouldn't retune the channel.
+        else if(isValid(message) && message.getTimeslot() == 0 && message instanceof LCMessage lcMessage &&
+                mColorCodeGate.passes(message))
         {
             processLinkControl(lcMessage, false);
         }
@@ -1146,8 +1159,8 @@ public class DMRDecoderState extends TimeslotDecoderState
                     updateRestChannel(((CapacityPlusRestChannel)message).getRestChannel());
                 }
                 break;
-            case FULL_CAPACITY_PLUS_ENCRYPTED_VOICE_CHANNEL_USER:
-                if(message instanceof CapacityPlusEncryptedVoiceChannelUser cpgvcu)
+            case FULL_MOTOROLA_RAS_GROUP_VOICE_CHANNEL_USER:
+                if(message instanceof MotorolaRasGroupVoiceChannelUser cpgvcu)
                 {
                     if(isTerminator)
                     {
@@ -1179,6 +1192,25 @@ public class DMRDecoderState extends TimeslotDecoderState
                         ServiceOptions serviceOptions = cpgvcu.getServiceOptions();
                         updateCurrentCall(serviceOptions.isEncrypted() ? DecodeEventType.CALL_GROUP_ENCRYPTED :
                             DecodeEventType.CALL_GROUP, serviceOptions.toString(), message.getTimestamp());
+                    }
+                }
+                break;
+            case FULL_MOTOROLA_UNIT_TO_UNIT_VOICE_CHANNEL_USER:
+            case FULL_MOTOROLA_RAS_UNIT_TO_UNIT_VOICE_CHANNEL_USER:
+                if(message instanceof MotorolaUnitToUnitVoiceChannelUser muuvcu)
+                {
+                    if(isTerminator)
+                    {
+                        closeCurrentCallEvent(message.getTimestamp());
+                        getIdentifierCollection().remove(Role.FROM);
+                        getIdentifierCollection().update(muuvcu.getTargetRadio());
+                    }
+                    else
+                    {
+                        getIdentifierCollection().update(message.getIdentifiers());
+                        ServiceOptions serviceOptions = muuvcu.getServiceOptions();
+                        updateCurrentCall(serviceOptions.isEncrypted() ? DecodeEventType.CALL_UNIT_TO_UNIT_ENCRYPTED :
+                                DecodeEventType.CALL_UNIT_TO_UNIT, serviceOptions.toString(), message.getTimestamp());
                     }
                 }
                 break;
@@ -1481,31 +1513,27 @@ public class DMRDecoderState extends TimeslotDecoderState
     @Override
     public String getActivitySummary()
     {
-        StringBuilder sb = new StringBuilder();
+        //Only add the talker alias summary to timeslot 1 activity summary since we aggregate across both timeslots.
+        boolean addAliases = getTimeslot() == TimeslotMessage.TIMESLOT_1 && hasTrafficChannelManager();
 
-        boolean networkAdded = false;
+        if(mNetworkConfigurationMonitor == null && !addAliases)
+        {
+            return "";
+        }
+
+        ActivitySummary summary = new ActivitySummary("DMR");
 
         if(mNetworkConfigurationMonitor != null)
         {
-            sb.append(mNetworkConfigurationMonitor.getActivitySummary());
-            networkAdded = true;
+            mNetworkConfigurationMonitor.addActivitySummary(summary);
         }
 
-        //Only add the talker alias summary to timeslot 1 activity summary since we aggregate across both timeslots.
-        if(getTimeslot() == TimeslotMessage.TIMESLOT_1)
+        if(addAliases)
         {
-            if(networkAdded)
-            {
-                sb.append("\n");
-            }
-
-            if(hasTrafficChannelManager())
-            {
-                sb.append(mTrafficChannelManager.getTalkerAliasManager().getAliasSummary());
-            }
+            mTrafficChannelManager.getTalkerAliasManager().addAliasSummary(summary);
         }
 
-        return sb.toString();
+        return summary.toString();
     }
 
     @Override
@@ -1515,6 +1543,7 @@ public class DMRDecoderState extends TimeslotDecoderState
         {
             case REQUEST_RESET:
                 resetState();
+                mColorCodeGate.reset();
                 break;
             case NOTIFICATION_SOURCE_FREQUENCY:
                 setCurrentFrequency(event.getFrequency());

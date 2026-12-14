@@ -43,7 +43,7 @@ import io.github.dsheirer.identifier.patch.PatchGroup;
 import io.github.dsheirer.identifier.patch.PatchGroupIdentifier;
 import io.github.dsheirer.identifier.radio.RadioIdentifier;
 import io.github.dsheirer.gui.playlist.radioreference.RadioReferenceDecoder;
-import io.github.dsheirer.preference.UserPreferences;
+import io.github.dsheirer.settings.Settings;
 import io.github.dsheirer.identifier.talkgroup.TalkgroupIdentifier;
 import io.github.dsheirer.util.ThreadPool;
 import java.net.URI;
@@ -75,7 +75,7 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
     private static final java.util.Set<ThinlineRadioCoreBroadcaster> LIVE = ConcurrentHashMap.newKeySet();
 
     private final AliasModel mAliasModel;
-    private final UserPreferences mUserPreferences;
+    private final Settings mSettings;
     // Both attempts together stay under the server's 15 second wait for a requested upload.
     private static final int UPLOAD_ATTEMPTS = 2;
     private static final Duration UPLOAD_TIMEOUT = Duration.ofSeconds(6);
@@ -121,11 +121,11 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
     }
 
     public ThinlineRadioCoreBroadcaster(ThinlineRadioCoreConfiguration configuration, AliasModel aliasModel,
-                                        UserPreferences userPreferences)
+                                        Settings settings)
     {
         super(configuration);
         mAliasModel = aliasModel;
-        mUserPreferences = userPreferences;
+        mSettings = settings;
     }
 
     @Override
@@ -442,7 +442,7 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
             return false;
         }
         held.stage = Stage.DONE;
-        held.recording.removePendingReplay();
+        held.recording.release(this);
         return true;
     }
 
@@ -582,7 +582,7 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
         held.stage = Stage.DONE;
         mHeld.remove(recordingId);
         BY_RECORDING.remove(recordingId);
-        held.recording.removePendingReplay();
+        held.recording.release(this);
     }
 
     private ObjectNode baseReport(String type, String recordingId, IdentifierCollection identifiers, long start, long duration)
@@ -733,17 +733,17 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
 
     private String siteKey()
     {
-        if(mUserPreferences == null)
+        if(mSettings == null)
         {
             return "";
         }
-        String key = mUserPreferences.getThinlineRadioPreference().getApiKey();
+        String key = mSettings.getThinlineRadioSettings().getApiKey();
         return key == null ? "" : key.trim();
     }
 
     private String serverHost()
     {
-        String preference = mUserPreferences == null ? "" : mUserPreferences.getThinlineRadioPreference().getUrl();
+        String preference = mSettings == null ? "" : mSettings.getThinlineRadioSettings().getUrl();
         if(preference != null && !preference.isBlank())
         {
             return preference;

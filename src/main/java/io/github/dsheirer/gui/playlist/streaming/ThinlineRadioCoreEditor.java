@@ -88,7 +88,7 @@ public class ThinlineRadioCoreEditor extends RdioScannerEditor
         if(item != null)
         {
             getEnabledSwitch().setDisable(!ready);
-            String preferenceUrl = getPlaylistManager().getUserPreferences().getThinlineRadioPreference().getUrl();
+            String preferenceUrl = getPlaylistManager().getSettings().getThinlineRadioSettings().getUrl();
             String host = getHostTextField().getText();
             if(preferenceUrl != null && !preferenceUrl.isBlank() &&
                 (host == null || host.isBlank() || host.startsWith("http://localhost")))

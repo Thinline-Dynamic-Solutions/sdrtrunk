@@ -19,7 +19,7 @@
 package io.github.dsheirer.source.tuner.manager;
 
 import io.github.dsheirer.module.decode.DecodeQuality;
-import io.github.dsheirer.preference.source.TunerPreference;
+import io.github.dsheirer.settings.source.TunerSettings;
 import io.github.dsheirer.source.tuner.TunerController;
 import io.github.dsheirer.source.tuner.channel.TunerChannel;
 import io.github.dsheirer.source.tuner.ui.DiscoveredTunerModel;
@@ -41,19 +41,19 @@ public class DecodeQualityReporter
     private static final long REPORT_INTERVAL_SECONDS = TimeUnit.MINUTES.toSeconds(5);
 
     private final DiscoveredTunerModel mDiscoveredTunerModel;
-    private final TunerPreference mTunerPreference;
+    private final TunerSettings mTunerSettings;
     private final Map<String, DecodeQuality.Sample> mLastReport = new HashMap<>();
     private ScheduledFuture<?> mFuture;
 
     /**
      * Constructs an instance
      * @param discoveredTunerModel for the tuners and their channels
-     * @param tunerPreference to enable or disable the logging
+     * @param tunerSettings to enable or disable the logging
      */
-    public DecodeQualityReporter(DiscoveredTunerModel discoveredTunerModel, TunerPreference tunerPreference)
+    public DecodeQualityReporter(DiscoveredTunerModel discoveredTunerModel, TunerSettings tunerSettings)
     {
         mDiscoveredTunerModel = discoveredTunerModel;
-        mTunerPreference = tunerPreference;
+        mTunerSettings = tunerSettings;
     }
 
     public void start()
@@ -76,7 +76,7 @@ public class DecodeQualityReporter
 
     private void report()
     {
-        if(!mTunerPreference.isDecodeQualityLogging())
+        if(!mTunerSettings.isDecodeQualityLogging())
         {
             mLastReport.clear();
             return;

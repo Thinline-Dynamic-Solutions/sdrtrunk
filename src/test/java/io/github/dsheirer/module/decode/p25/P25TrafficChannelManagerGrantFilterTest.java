@@ -23,6 +23,7 @@ import com.google.common.eventbus.Subscribe;
 import io.github.dsheirer.alias.Alias;
 import io.github.dsheirer.alias.AliasList;
 import io.github.dsheirer.alias.id.talkgroup.Talkgroup;
+import io.github.dsheirer.alias.id.talkgroup.TalkgroupRange;
 import io.github.dsheirer.controller.channel.Channel;
 import io.github.dsheirer.controller.channel.event.ChannelStartProcessingRequest;
 import io.github.dsheirer.identifier.MutableIdentifierCollection;
@@ -48,8 +49,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Verifies the ignore data calls option for data grants that aren't data channel grants, and the ignore unaliased
- * talkgroups channel option of the P25 traffic channel manager.
+ * Verifies the ignore data calls option for data grants that aren't data channel grants, and that the P25 traffic
+ * channel manager doesn't allocate a traffic channel for grants to an alias that is set to Do Not Follow.
  */
 public class P25TrafficChannelManagerGrantFilterTest
 {
@@ -57,6 +58,7 @@ public class P25TrafficChannelManagerGrantFilterTest
     private static final long SPACING = 12_500L;
     private static final int ALIASED_TALKGROUP = 100;
     private static final int UNALIASED_TALKGROUP = 200;
+    private static final int DO_NOT_FOLLOW_TALKGROUP = 300;
 
     /**
      * Captures traffic channel start requests and decode events.
@@ -67,13 +69,18 @@ public class P25TrafficChannelManagerGrantFilterTest
         private final List<Long> mStartedFrequencies = new ArrayList<>();
         private final List<IDecodeEvent> mEvents = new ArrayList<>();
 
-        Harness(DecodeConfigP25 config, boolean ignoreUnaliased)
+        Harness(DecodeConfigP25 config, boolean doNotFollowUnaliased)
+        {
+            this(config, doNotFollowUnaliased, false);
+        }
+
+        Harness(DecodeConfigP25 config, boolean doNotFollowUnaliased, boolean ignoreUnaliased)
         {
             Channel parent = new Channel("control");
             config.setIgnoreUnaliasedTalkgroups(ignoreUnaliased);
             parent.setDecodeConfiguration(config);
             mManager = new P25TrafficChannelManager(parent);
-            mManager.setAliasList(aliasList());
+            mManager.setAliasList(aliasList(doNotFollowUnaliased));
             EventBus eventBus = new EventBus();
             eventBus.register(this);
             mManager.setInterModuleEventBus(eventBus);
@@ -93,12 +100,31 @@ public class P25TrafficChannelManagerGrantFilterTest
         }
     }
 
-    private static AliasList aliasList()
+    /**
+     * Alias list with an aliased talkgroup, a talkgroup set to Do Not Follow and optionally a talkgroup range set to
+     * Do Not Follow that matches all of the other talkgroups.
+     */
+    private static AliasList aliasList(boolean doNotFollowUnaliased)
     {
-        Alias alias = new Alias("Aliased");
-        alias.addAliasID(new Talkgroup(Protocol.APCO25, ALIASED_TALKGROUP));
         AliasList aliasList = new AliasList("test");
-        aliasList.addAlias(alias);
+
+        Alias aliased = new Alias("Aliased");
+        aliased.addAliasID(new Talkgroup(Protocol.APCO25, ALIASED_TALKGROUP));
+        aliasList.addAlias(aliased);
+
+        Alias doNotFollow = new Alias("Do Not Follow");
+        doNotFollow.addAliasID(new Talkgroup(Protocol.APCO25, DO_NOT_FOLLOW_TALKGROUP));
+        doNotFollow.setDoNotFollow(true);
+        aliasList.addAlias(doNotFollow);
+
+        if(doNotFollowUnaliased)
+        {
+            Alias unaliased = new Alias("Unaliased");
+            unaliased.addAliasID(new TalkgroupRange(Protocol.APCO25, 1, 65535));
+            unaliased.setDoNotFollow(true);
+            aliasList.addAlias(unaliased);
+        }
+
         return aliasList;
     }
 
@@ -177,16 +203,25 @@ public class P25TrafficChannelManagerGrantFilterTest
     }
 
     @Test
-    void phase1UnaliasedTalkgroupIsIgnoredWhenOptionEnabled()
+    void phase1DoNotFollowTalkgroupIsIgnored()
+    {
+        Harness h = new Harness(phase1(false), false);
+        p1Grant(h, fdma(10), DO_NOT_FOLLOW_TALKGROUP);
+        assertTrue(h.mStartedFrequencies.isEmpty());
+        assertTrue(h.lastDetails().startsWith("IGNORED: PHASE 1 DO NOT FOLLOW"), h.lastDetails());
+    }
+
+    @Test
+    void phase1UnaliasedTalkgroupIsIgnoredByDoNotFollowRange()
     {
         Harness h = new Harness(phase1(false), true);
         p1Grant(h, fdma(10), UNALIASED_TALKGROUP);
         assertTrue(h.mStartedFrequencies.isEmpty());
-        assertTrue(h.lastDetails().startsWith("IGNORED: PHASE 1 UNALIASED TALKGROUP"), h.lastDetails());
+        assertTrue(h.lastDetails().startsWith("IGNORED: PHASE 1 DO NOT FOLLOW"), h.lastDetails());
     }
 
     @Test
-    void phase1AliasedTalkgroupIsTunedWhenOptionEnabled()
+    void phase1AliasedTalkgroupIsTunedWithDoNotFollowRange()
     {
         Harness h = new Harness(phase1(false), true);
         p1Grant(h, fdma(10), ALIASED_TALKGROUP);
@@ -194,7 +229,7 @@ public class P25TrafficChannelManagerGrantFilterTest
     }
 
     @Test
-    void phase1UnaliasedTalkgroupIsTunedWhenOptionDisabled()
+    void phase1UnaliasedTalkgroupIsTunedWithoutDoNotFollowRange()
     {
         Harness h = new Harness(phase1(false), false);
         p1Grant(h, fdma(10), UNALIASED_TALKGROUP);
@@ -202,12 +237,39 @@ public class P25TrafficChannelManagerGrantFilterTest
     }
 
     @Test
+    void phase1UnaliasedTalkgroupIsIgnoredWhenOptionEnabled()
+    {
+        Harness h = new Harness(phase1(false), false, true);
+        p1Grant(h, fdma(10), UNALIASED_TALKGROUP);
+        assertTrue(h.mStartedFrequencies.isEmpty());
+        assertTrue(h.lastDetails().startsWith("IGNORED: PHASE 1 UNALIASED TALKGROUP"), h.lastDetails());
+    }
+
+    @Test
+    void phase1AliasedTalkgroupIsTunedWhenUnaliasedOptionEnabled()
+    {
+        Harness h = new Harness(phase1(false), false, true);
+        p1Grant(h, fdma(10), ALIASED_TALKGROUP);
+        assertEquals(List.of(BASE + 10 * SPACING), h.mStartedFrequencies);
+    }
+
+    @Test
     void phase2UnaliasedTalkgroupIsIgnoredWhenOptionEnabled()
+    {
+        Harness h = new Harness(new DecodeConfigP25Phase2(), false, true);
+        h.mManager.processP2ChannelGrant(tdma(5, 1), VoiceServiceOptions.createUnencrypted(), ic(UNALIASED_TALKGROUP),
+                MacOpcode.PHASE1_C0_GROUP_VOICE_CHANNEL_GRANT_EXPLICIT, 1000, "test");
+        assertTrue(h.mStartedFrequencies.isEmpty());
+        assertTrue(h.lastDetails().contains("UNALIASED TALKGROUP IGNORED"), h.lastDetails());
+    }
+
+    @Test
+    void phase2UnaliasedTalkgroupIsIgnoredByDoNotFollowRange()
     {
         Harness h = new Harness(new DecodeConfigP25Phase2(), true);
         h.mManager.processP2ChannelGrant(tdma(5, 1), VoiceServiceOptions.createUnencrypted(), ic(UNALIASED_TALKGROUP),
                 MacOpcode.PHASE1_C0_GROUP_VOICE_CHANNEL_GRANT_EXPLICIT, 1000, "test");
         assertTrue(h.mStartedFrequencies.isEmpty());
-        assertTrue(h.lastDetails().contains("UNALIASED TALKGROUP IGNORED"), h.lastDetails());
+        assertTrue(h.lastDetails().contains("DO NOT FOLLOW IGNORED"), h.lastDetails());
     }
 }

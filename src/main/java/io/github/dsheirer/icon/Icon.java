@@ -32,7 +32,6 @@ import javafx.util.Callback;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.swing.ImageIcon;
 import java.net.URL;
 import java.nio.file.Path;
 import java.util.Objects;
@@ -46,7 +45,6 @@ public class Icon implements Comparable<Icon>
     private StringProperty mPath = new SimpleStringProperty();
     private BooleanProperty mDefaultIcon = new SimpleBooleanProperty();
     private BooleanProperty mStandardIcon = new SimpleBooleanProperty();
-    private ImageIcon mImageIcon;
     private Image mFxImage;
     private boolean mFxImageLoaded = false;
 
@@ -168,40 +166,6 @@ public class Icon implements Comparable<Icon>
         mPath.set(path);
     }
 
-    @JsonIgnore
-    public ImageIcon getIcon()
-    {
-        if(mImageIcon == null && mPath != null)
-        {
-            try
-            {
-                if(!getPath().startsWith("images"))
-                {
-                    mImageIcon = new ImageIcon(getPath());
-                }
-                else
-                {
-                    URL imageURL = Icon.class.getResource(getPath());
-
-                    if(imageURL == null && !getPath().startsWith("/"))
-                    {
-                        imageURL = (Icon.class.getResource("/" + getPath()));
-                    }
-
-                    if(imageURL != null)
-                    {
-                        mImageIcon = new ImageIcon(imageURL);
-                    }
-                }
-            }
-            catch(Exception e)
-            {
-                mLog.error("Error loading Icon [" + getPath() + "]", e);
-            }
-        }
-
-        return mImageIcon;
-    }
 
     /**
      * Lazy loads an FX image for the icon and retains it in memory.
@@ -224,7 +188,17 @@ public class Icon implements Comparable<Icon>
             {
                 if(getPath().startsWith("images"))
                 {
-                    mFxImage = new Image(getPath(), 0, ICON_HEIGHT_JAVAFX, true, true);
+                    //Resolve the bundled image explicitly since JavaFX uses the thread's context class loader, which
+                    //can be null
+                    URL url = Icon.class.getResource("/" + getPath());
+
+                    if(url == null)
+                    {
+                        mLog.error("Error loading icon [" + getName() + " " + getPath() + "] - image not found");
+                        return null;
+                    }
+
+                    mFxImage = new Image(url.toExternalForm(), 0, ICON_HEIGHT_JAVAFX, true, true);
                 }
                 else
                 {

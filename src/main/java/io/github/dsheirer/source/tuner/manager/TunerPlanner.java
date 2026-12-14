@@ -18,7 +18,7 @@
  */
 package io.github.dsheirer.source.tuner.manager;
 
-import io.github.dsheirer.preference.directory.DirectoryPreference;
+import io.github.dsheirer.settings.directory.DirectorySettings;
 import io.github.dsheirer.source.tuner.TunerController;
 import io.github.dsheirer.source.tuner.channel.TunerChannel;
 import io.github.dsheirer.source.tuner.ui.DiscoveredTunerModel;
@@ -64,12 +64,12 @@ public class TunerPlanner
     /**
      * Constructs an instance
      * @param discoveredTunerModel for the tuners and their channels
-     * @param directoryPreference for the location of the learned traffic frequency file
+     * @param directorySettings for the location of the learned traffic frequency file
      */
-    public TunerPlanner(DiscoveredTunerModel discoveredTunerModel, DirectoryPreference directoryPreference)
+    public TunerPlanner(DiscoveredTunerModel discoveredTunerModel, DirectorySettings directorySettings)
     {
         mDiscoveredTunerModel = discoveredTunerModel;
-        Path logPath = directoryPreference.getDirectoryConfiguration().resolve(TRAFFIC_FREQUENCY_FILE);
+        Path logPath = directorySettings.getDirectoryConfiguration().resolve(TRAFFIC_FREQUENCY_FILE);
         mTrafficFrequencyLog = new TrafficFrequencyLog(logPath);
     }
 

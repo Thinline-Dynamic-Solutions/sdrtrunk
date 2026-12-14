@@ -26,6 +26,9 @@ import io.github.dsheirer.controller.channel.ChannelEvent;
 import io.github.dsheirer.controller.channel.IChannelEventListener;
 import io.github.dsheirer.controller.channel.IChannelEventProvider;
 import io.github.dsheirer.controller.channel.event.ChannelStartProcessingRequest;
+import io.github.dsheirer.health.CallOutcome;
+import io.github.dsheirer.health.CallTally;
+import io.github.dsheirer.health.HealthRegistry;
 import io.github.dsheirer.identifier.Form;
 import io.github.dsheirer.identifier.Identifier;
 import io.github.dsheirer.identifier.IdentifierClass;
@@ -43,11 +46,14 @@ import io.github.dsheirer.module.decode.event.IDecodeEvent;
 import io.github.dsheirer.module.decode.event.IDecodeEventProvider;
 import io.github.dsheirer.module.decode.nxdn.channel.ChannelFrequency;
 import io.github.dsheirer.module.decode.nxdn.channel.NXDNChannel;
+import io.github.dsheirer.module.decode.nxdn.channel.NXDNChannelDFA;
 import io.github.dsheirer.module.decode.nxdn.channel.NXDNChannelFake;
+import io.github.dsheirer.module.decode.nxdn.channel.NXDNChannelLookup;
 import io.github.dsheirer.module.decode.nxdn.identifier.NXDNTalkerAliasIdentifier;
 import io.github.dsheirer.module.decode.nxdn.layer3.call.DataCallAssignment;
 import io.github.dsheirer.module.decode.nxdn.layer3.call.VoiceCall;
 import io.github.dsheirer.module.decode.nxdn.layer3.call.VoiceCallAssignment;
+import io.github.dsheirer.module.decode.nxdn.layer3.call.VoiceCallAssignmentDuplicateControl;
 import io.github.dsheirer.module.decode.nxdn.layer3.call.VoiceCallAssignmentDuplicateTraffic;
 import io.github.dsheirer.module.decode.nxdn.layer3.type.AudioCodec;
 import io.github.dsheirer.module.decode.nxdn.layer3.type.CallTimer;
@@ -81,7 +87,15 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(NXDNTrafficChannelManager.class);
     public static final String MAX_TRAFFIC_CHANNELS_EXCEEDED = "MAX TRAFFIC CHANNELS EXCEEDED";
+    public static final String IGNORED_DO_NOT_FOLLOW = "IGNORED DO NOT FOLLOW";
     public static final String CHANNEL_START_REJECTED = "CHANNEL START REJECTED";
+    /**
+     * A controller can assign a call to a channel and then, a fraction of a second later, assign the same call to a
+     * different channel.  A call event that's no longer than this and that a new assignment follows within the move
+     * window is moved to the new channel, instead of leaving a fraction-of-a-second event behind.
+     */
+    static final long MOVED_CALL_MAX_DURATION_MS = 500;
+    static final long MOVED_CALL_WINDOW_MS = 1000;
     private final Channel mParentChannel;
     private final DecodeEventDuplicateDetector mDuplicateDetector = new DecodeEventDuplicateDetector();
     private final List<ChannelFrequency> mChannelFrequencies = new ArrayList<>();
@@ -104,6 +118,8 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
      *
      * @param parentChannel configuration for the parent channel
      */
+    private CallTally mCallTally;
+
     public NXDNTrafficChannelManager(Channel parentChannel)
     {
         mParentChannel = parentChannel;
@@ -148,6 +164,7 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
     /**
      * Talker alias manager
      */
+    @Override
     public TalkerAliasManager getTalkerAliasManager()
     {
         return mTalkerAliasManager;
@@ -199,6 +216,7 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
     private @NonNull Channel createTrafficChannel(DecodeConfigNXDN decodeConfig)
     {
         Channel trafficChannel = new Channel("T-" + mParentChannel.getName(), Channel.ChannelType.TRAFFIC);
+        trafficChannel.setParentChannel(mParentChannel);
         trafficChannel.setAliasListName(mParentChannel.getAliasListName());
         trafficChannel.setSystem(mParentChannel.getSystem());
         trafficChannel.setSite(mParentChannel.getSite());
@@ -209,20 +227,54 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
     }
 
     /**
+     * Key for the event tracker map: the channel's downlink frequency, or when the channel map doesn't give a frequency
+     * for the channel, a negative key made from the channel number, so that the call is still tracked.
+     *
+     * @param channel for the call, can be null
+     * @return key, or 0 for a null channel
+     */
+    static long getTrackerKey(IChannelDescriptor channel)
+    {
+        if(channel == null)
+        {
+            return 0;
+        }
+
+        long frequency = channel.getDownlinkFrequency();
+
+        if(frequency > 0)
+        {
+            return frequency;
+        }
+
+        if(channel instanceof NXDNChannelLookup lookup)
+        {
+            return -1L - lookup.getChannelNumber();
+        }
+
+        if(channel instanceof NXDNChannelDFA dfa)
+        {
+            return -1L - dfa.getOutboundChannelNumber();
+        }
+
+        return 0;
+    }
+
+    /**
      * Retrieves the current event tracker for the specified channel and if the tracker is stale relative to the
      * timestamp, returns null, otherwise returns the current tracker.
      *
-     * @param frequency to look up the tracker
+     * @param key to look up the tracker (see getTrackerKey())
      * @param timestamp to compare for staleness
      * @return tracker or null
      */
-    private NXDNChannelEventTracker getTrackerRemoveIfStale(long frequency, long timestamp)
+    private NXDNChannelEventTracker getTrackerRemoveIfStale(long key, long timestamp)
     {
-        NXDNChannelEventTracker tracker = mEventTrackerMap.get(frequency);
+        NXDNChannelEventTracker tracker = mEventTrackerMap.get(key);
 
         if(tracker != null && tracker.isStale(timestamp))
         {
-            removeTracker(frequency);
+            removeTracker(key);
             tracker = null;
         }
 
@@ -246,8 +298,7 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
     {
         if(mDecodeEventListener != null)
         {
-            if(decodeEvent.getEventType() == DecodeEventType.DATA_CALL && mDuplicateDetector.isDuplicate(decodeEvent,
-                    System.currentTimeMillis()))
+            if(decodeEvent.getEventType() == DecodeEventType.DATA_CALL && mDuplicateDetector.isDuplicate(decodeEvent))
             {
                 return;
             }
@@ -294,16 +345,60 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
     private NXDNChannelEventTracker createTracker(DecodeEventType eventType, IdentifierCollection ic,
                                                   NXDNChannel channel, long timestamp)
     {
-        long frequency = channel != null ? channel.getDownlinkFrequency() : 0;
-
         DecodeEvent event = NXDNDecodeEvent.builder(eventType, timestamp)
                 .timeslot(0)
                 .channel(channel)
                 .identifiers(ic)
                 .build();
         NXDNChannelEventTracker tracker = new NXDNChannelEventTracker(event);
-        mEventTrackerMap.put(frequency, tracker);
+        mEventTrackerMap.put(getTrackerKey(channel), tracker);
         return tracker;
+    }
+
+    /**
+     * Finds the call event on another channel that a new assignment for this channel moves.  A controller can assign
+     * a call to a channel and then, a fraction of a second later, assign the same call (same TO and FROM) to another
+     * channel.  The event moves to the new channel when it's short, recent, and the traffic channel hasn't picked it up.
+     * Note: this method is not thread safe and the calling method must protect access using mLock.
+     *
+     * @param ic of the new assignment, with TO and FROM identifiers
+     * @param channel of the new assignment
+     * @param timestamp of the new assignment
+     * @return the moved tracker, now keyed to the new channel, or null
+     */
+    private NXDNChannelEventTracker moveCall(IdentifierCollection ic, NXDNChannel channel, long timestamp)
+    {
+        Identifier to = ic.getToIdentifier();
+        Identifier from = ic.getFromIdentifier();
+
+        if(channel == null || to == null || from == null || from.getForm() != Form.RADIO)
+        {
+            return null;
+        }
+
+        long key = getTrackerKey(channel);
+
+        for(Map.Entry<Long,NXDNChannelEventTracker> entry: mEventTrackerMap.entrySet())
+        {
+            NXDNChannelEventTracker tracker = entry.getValue();
+            DecodeEvent event = tracker.getEvent();
+            long lastUpdate = Math.max(event.getTimeStart(), event.getTimeEnd());
+
+            if(entry.getKey() != key && !tracker.isStarted() && !tracker.isComplete() &&
+                    !tracker.isStartedFromAudio() && event.getDuration() <= MOVED_CALL_MAX_DURATION_MS &&
+                    timestamp >= lastUpdate && timestamp - lastUpdate <= MOVED_CALL_WINDOW_MS &&
+                    to.equals(event.getIdentifierCollection().getToIdentifier()) &&
+                    from.equals(event.getIdentifierCollection().getFromIdentifier()))
+            {
+                mEventTrackerMap.remove(entry.getKey());
+                mEventTrackerMap.put(key, tracker);
+                event.setChannelDescriptor(channel);
+                tracker.setTrafficChannelAllocated(false);
+                return tracker;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -313,7 +408,7 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
      */
     public void processDataCallAssignment(DataCallAssignment dca)
     {
-        if(dca.hasChannel() && dca.getChannel().getDownlinkFrequency() > 0)
+        if(dca.hasChannel())
         {
             DecodeEventType eventType = dca.getEncryptionKeyIdentifier().isEncrypted() ?
                     DecodeEventType.DATA_CALL_ENCRYPTED : DecodeEventType.DATA_CALL;
@@ -330,13 +425,15 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
     private void processDataCall(List<Identifier> identifiers, NXDNChannel channel, DecodeEventType eventType,
                                  long timestamp, DataCallOption dco, CallTimer callTimer)
     {
-        if(channel.getDownlinkFrequency() > 0)
+        long key = getTrackerKey(channel);
+
+        if(key != 0)
         {
             mLock.lock();
 
             try
             {
-                NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(channel.getDownlinkFrequency(), timestamp);
+                NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(key, timestamp);
                 MutableIdentifierCollection ic = getMergedIdentifierCollection(identifiers);
                 if(tracker != null)
                 {
@@ -347,7 +444,7 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
                     }
                     else
                     {
-                        removeTracker(channel.getDownlinkFrequency());
+                        removeTracker(key);
                         tracker = null;
                     }
                 }
@@ -363,6 +460,12 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
                 if(mIgnoreDataCalls)
                 {
                     tracker.prefixDetails("IGNORED DATA");
+                    tallyCall(true, tracker, CallOutcome.DATA);
+                }
+                else if(isDoNotFollow(ic.getToIdentifier()))
+                {
+                    tracker.prefixDetails(IGNORED_DO_NOT_FOLLOW);
+                    tallyCall(true, tracker, CallOutcome.IGNORED);
                 }
                 else
                 {
@@ -375,12 +478,17 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
 
                         if(traffic != null)
                         {
-                            requestTrafficChannelStart(traffic, channel, ic, tracker, timestamp);
+                            startAndTally(true, traffic, channel, ic, tracker, timestamp);
                         }
                         else
                         {
                             tracker.addDetails(MAX_TRAFFIC_CHANNELS_EXCEEDED + " " + tracker.getEvent().getDetails());
+                            tallyCall(true, tracker, CallOutcome.NO_RECORDER);
                         }
+                    }
+                    else
+                    {
+                        tallyCall(true, tracker, channel.isValid() ? CallOutcome.RECORDED : CallOutcome.NO_FREQUENCY);
                     }
                 }
 
@@ -400,10 +508,12 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
      */
     public void processVoiceCallAssignment(VoiceCallAssignment vca)
     {
-        if(vca.hasChannel() && vca.getChannel().getDownlinkFrequency() > 0)
+        if(vca.hasChannel())
         {
+            //A duplicate assignment announces a second call that a radio can join, so it doesn't move a call.
             processVoiceCall(vca.getIdentifiers(), vca.getChannel(), vca.getCallType(), vca.getEncryptionKeyIdentifier(),
-                    vca.getTimestamp(), vca.getCallOption(), vca.getCallTimer());
+                    vca.getTimestamp(), vca.getCallOption(), vca.getCallTimer(),
+                    !(vca instanceof VoiceCallAssignmentDuplicateControl));
         }
     }
 
@@ -458,8 +568,8 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
 
         try
         {
-            long frequency = channel != null ? channel.getDownlinkFrequency() : 0;
-            NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(frequency, timestamp);
+            long key = getTrackerKey(channel);
+            NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(key, timestamp);
 
             if(tracker != null)
             {
@@ -485,22 +595,51 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
     }
 
     /**
-     * Updates the end time for an ongoing call to reflect progress
-     * @param channel descriptor for the traffic channel
+     * Processes call audio: updates the end time for an ongoing call to reflect progress, or creates a call event when
+     * there isn't one, since a conventional transmission can send audio (and the talker alias) before the first call
+     * message that identifies the call.  The first call message then updates this event.
+     * @param channel descriptor for the traffic channel, can be null
+     * @param talkerAlias for the talker of this transmission, can be null
+     * @param encrypted true when the call is known to be encrypted
+     * @param canStartCall true when the audio is reliable enough to create a call event when there isn't one
+     * @param timestamp of the audio
      */
-    public void processCallProgressUpdate(IChannelDescriptor channel, long timestamp)
+    public void processAudio(IChannelDescriptor channel, NXDNTalkerAliasIdentifier talkerAlias, boolean encrypted,
+                             boolean canStartCall, long timestamp)
     {
         mLock.lock();
         try
         {
-            long frequency = channel != null ? channel.getDownlinkFrequency() : 0;
-            NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(frequency, timestamp);
+            long key = getTrackerKey(channel);
+            NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(key, timestamp);
 
-            if(tracker != null)
+            if(tracker == null)
             {
-                tracker.updateDurationTraffic(timestamp);
-                broadcast(tracker);
+                if(!canStartCall)
+                {
+                    return;
+                }
+
+                //Only the talker alias: TO/FROM left in the decoder state from the previous call may not be this call's
+                List<Identifier> identifiers = new ArrayList<>();
+
+                if(talkerAlias != null)
+                {
+                    identifiers.add(talkerAlias);
+                }
+
+                tracker = createTracker(encrypted ? DecodeEventType.CALL_ENCRYPTED : DecodeEventType.CALL,
+                        getMergedIdentifierCollection(identifiers), channel instanceof NXDNChannel nxdn ? nxdn : null,
+                        timestamp);
+                tracker.setStartedFromAudio(true);
             }
+            else if(tracker.isStartedFromAudio())
+            {
+                tracker.addIdentifierIfMissing(talkerAlias);
+            }
+
+            tracker.updateDurationTraffic(timestamp);
+            broadcast(tracker);
         }
         finally
         {
@@ -519,14 +658,14 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
 
         try
         {
-            long frequency = channel != null ? channel.getDownlinkFrequency() : 0;
-            NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(frequency, timestamp);
+            long key = getTrackerKey(channel);
+            NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(key, timestamp);
 
             if(tracker != null)
             {
                 tracker.completeTraffic(timestamp);
                 broadcast(tracker);
-                removeTracker(frequency);
+                removeTracker(key);
             }
         }
         finally
@@ -540,37 +679,84 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
      * @param identifiers for the call
      * @param channel for the call
      */
-    private void processVoiceCall(List<Identifier> identifiers, NXDNChannel channel, CallType callType,
-                                  EncryptionKeyIdentifier encryption, long timestamp, VoiceCallOption vco,
-                                  CallTimer callTimer)
+    void processVoiceCall(List<Identifier> identifiers, NXDNChannel channel, CallType callType,
+                          EncryptionKeyIdentifier encryption, long timestamp, VoiceCallOption vco,
+                          CallTimer callTimer)
+    {
+        processVoiceCall(identifiers, channel, callType, encryption, timestamp, vco, callTimer, false);
+    }
+
+    /**
+     * Process a voice call assignment or notification
+     * @param identifiers for the call
+     * @param channel for the call
+     * @param canMove true for a control channel assignment, which can move a call event from another channel
+     */
+    void processVoiceCall(List<Identifier> identifiers, NXDNChannel channel, CallType callType,
+                          EncryptionKeyIdentifier encryption, long timestamp, VoiceCallOption vco,
+                          CallTimer callTimer, boolean canMove)
     {
         mLock.lock();
 
         long frequency = channel != null ? channel.getDownlinkFrequency() : 0;
+        long key = getTrackerKey(channel);
 
         try
         {
-            NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(frequency, timestamp);
+            NXDNChannelEventTracker tracker = getTrackerRemoveIfStale(key, timestamp);
             MutableIdentifierCollection ic = getMergedIdentifierCollection(identifiers);
             //Apply the stored talker alias for the radio (enrich() returns a copy, so update the collection in place)
             mTalkerAliasManager.enrichMutable(ic);
+            boolean identified = false;
+
             if(tracker != null)
             {
-                if(tracker.isSameCallCheckingToAndFrom(ic, timestamp))
+                if(tracker.isStartedFromAudio())
+                {
+                    //The event was created from the call audio.  This first call message identifies the call.
+                    Identifier eventAlias = tracker.getEvent().getIdentifierCollection()
+                            .getIdentifier(IdentifierClass.USER, Form.TALKER_ALIAS, Role.FROM);
+
+                    if(eventAlias != null && ic.getIdentifier(IdentifierClass.USER, Form.TALKER_ALIAS, Role.FROM) == null)
+                    {
+                        ic.update(eventAlias);
+                    }
+
+                    tracker.getEvent().setIdentifierCollection(ic);
+                    tracker.getEvent().setDecodeEventType(getType(callType, encryption));
+                    tracker.setStartedFromAudio(false);
+                    identified = true;
+                }
+                else if(tracker.isSameCallCheckingToAndFrom(ic, timestamp))
                 {
                     tracker.updateDurationControl(timestamp);
                 }
                 else
                 {
-                    removeTracker(frequency);
+                    removeTracker(key);
                     tracker = null;
                 }
             }
 
-            if(tracker == null)
+            //No call event on this channel, or another call's: it can be this call, moved here from another channel
+            if(tracker == null && canMove)
             {
-                DecodeEventType eventType = getType(callType, encryption);
-                tracker = createTracker(eventType, ic, channel, timestamp);
+                tracker = moveCall(ic, channel, timestamp);
+
+                if(tracker != null)
+                {
+                    tracker.updateDurationControl(timestamp);
+                }
+            }
+
+            if(tracker == null || identified)
+            {
+                if(tracker == null)
+                {
+                    DecodeEventType eventType = getType(callType, encryption);
+                    tracker = createTracker(eventType, ic, channel, timestamp);
+                }
+
                 AudioCodec audioCodec = vco.getCodec();
                 TransmissionMode mode = vco.getTransmissionMode();
 
@@ -585,10 +771,18 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
             }
 
             boolean ignoreEncrypted = mIgnoreEncryptedCalls && encryption.isEncrypted();
+            //A placeholder channel (duplicate traffic) counts only toward a call already counted.
+            boolean counted = !(channel instanceof NXDNChannelFake) || tracker.getCallOutcome() != null;
 
             if(ignoreEncrypted)
             {
                 tracker.prefixDetails("IGNORED ENCRYPTED");
+                tallyCall(counted, tracker, CallOutcome.ENCRYPTED);
+            }
+            else if(isDoNotFollow(ic.getToIdentifier()))
+            {
+                tracker.prefixDetails(IGNORED_DO_NOT_FOLLOW);
+                tallyCall(counted, tracker, CallOutcome.IGNORED);
             }
             else if(!tracker.isTrafficChannelAllocated() && channel != null && channel.isValid() &&
                     channel.getDownlinkFrequency() != getCurrentControlFrequency() &&
@@ -599,12 +793,20 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
 
                 if(traffic != null)
                 {
-                    requestTrafficChannelStart(traffic, channel, ic, tracker, timestamp);
+                    startAndTally(counted, traffic, channel, ic, tracker, timestamp);
                 }
                 else
                 {
                     tracker.addDetails(MAX_TRAFFIC_CHANNELS_EXCEEDED + " " + tracker.getEvent().getDetails());
+                    tallyCall(counted, tracker, CallOutcome.NO_RECORDER);
                 }
+            }
+            else
+            {
+                //Followed already (a traffic channel runs on it, or it's the control channel's own), or a channel the
+                //channel map doesn't give a frequency for.
+                tallyCall(counted, tracker, channel != null && channel.isValid() && frequency > 0 ?
+                    CallOutcome.RECORDED : CallOutcome.NO_FREQUENCY);
             }
 
             broadcast(tracker);
@@ -624,30 +826,74 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
      * @param ic containing identifiers for the call
      * @param tracker to update with channel allocation flag
      */
-    private void requestTrafficChannelStart(Channel trafficChannel, NXDNChannel nxdnChannel,
-                                            IdentifierCollection ic, NXDNChannelEventTracker tracker, long timestamp)
+    private boolean requestTrafficChannelStart(Channel trafficChannel, NXDNChannel nxdnChannel,
+                                               IdentifierCollection ic, NXDNChannelEventTracker tracker,
+                                               long timestamp)
     {
         if(nxdnChannel != null && nxdnChannel.getDownlinkFrequency() > 0 && getInterModuleEventBus() != null)
         {
             SourceConfigTuner sourceConfig = new SourceConfigTuner();
             sourceConfig.setFrequency(nxdnChannel.getDownlinkFrequency());
-            if(mParentChannel.getSourceConfiguration() instanceof SourceConfigTuner parentConfigTuner)
-            {
-                sourceConfig.setPreferredTuner(parentConfigTuner.getPreferredTuner());
-            }
+            sourceConfig.setPreferredTuner(getPreferredTuner(mParentChannel));
             trafficChannel.setSourceConfiguration(sourceConfig);
             mAllocatedTrafficChannelMap.put(nxdnChannel.getDownlinkFrequency(), trafficChannel);
             ChannelStartProcessingRequest startChannelRequest = new ChannelStartProcessingRequest(trafficChannel,
                     nxdnChannel, ic, this);
             startChannelRequest.setStartTimestamp(timestamp);
             startChannelRequest.addPreloadDataContent(new NXDNChannelInfoPreloadData(mChannelAccessInformation, mChannelFrequencies));
-            getInterModuleEventBus().post(startChannelRequest);
+            //Allocated before the request: a request no tuner can take is rejected while it's posted, and the
+            //rejection clears this.
             tracker.setTrafficChannelAllocated(true);
+            getInterModuleEventBus().post(startChannelRequest);
+            return true;
         }
         else
         {
             //Return the channel to the traffic channel pool if we didn't start it.
             mAvailableTrafficChannelQueue.add(trafficChannel);
+            return false;
+        }
+    }
+
+    /**
+     * Calls this control channel announced and what became of each, for node health reports.  Asked for at the first
+     * call: an NXDN channel that never announces one (conventional) has no calls counted, and is reported as a channel.
+     */
+    private CallTally calls()
+    {
+        if(mCallTally == null)
+        {
+            mCallTally = HealthRegistry.getInstance().calls(mParentChannel);
+        }
+
+        return mCallTally;
+    }
+
+    /**
+     * Counts a call by what has become of it so far, for node health reports.
+     * @param counted false for a call heard only on a placeholder channel, not counted
+     */
+    private void tallyCall(boolean counted, NXDNChannelEventTracker tracker, CallOutcome outcome)
+    {
+        if(counted && tracker != null)
+        {
+            tracker.tally(calls(), outcome);
+        }
+    }
+
+    /**
+     * Starts a traffic channel for a call and counts the call as recorded.  It's counted before the request, because a
+     * request no tuner can take is rejected while it's made (the rejection moves the call to noSource).  A request
+     * that can't be made (no frequency) says so.
+     */
+    private void startAndTally(boolean counted, Channel trafficChannel, NXDNChannel nxdnChannel,
+                               IdentifierCollection ic, NXDNChannelEventTracker tracker, long timestamp)
+    {
+        tallyCall(counted, tracker, CallOutcome.RECORDED);
+
+        if(!requestTrafficChannelStart(trafficChannel, nxdnChannel, ic, tracker, timestamp))
+        {
+            tallyCall(counted, tracker, CallOutcome.NO_FREQUENCY);
         }
     }
 
@@ -756,16 +1002,16 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
     }
 
     /**
-     * Remotes the event tracker from the tracker map
-     * @param frequency for the tracker
+     * Removes the event tracker from the tracker map
+     * @param key for the tracker (see getTrackerKey())
      */
-    private void removeTracker(long frequency)
+    private void removeTracker(long key)
     {
         mLock.lock();
 
         try
         {
-            mEventTrackerMap.remove(frequency);
+            mEventTrackerMap.remove(key);
         }
         finally
         {
@@ -829,6 +1075,11 @@ public class NXDNTrafficChannelManager extends TrafficChannelManager implements 
 
                                         if(tracker != null)
                                         {
+                                            if(tracker.getCallOutcome() == CallOutcome.RECORDED)
+                                            {
+                                                tracker.tally(calls(), CallOutcome.NO_SOURCE);
+                                            }
+
                                             if(!tracker.getEvent().getDetails().contains(CHANNEL_START_REJECTED))
                                             {
                                                 tracker.addDetails(CHANNEL_START_REJECTED + " " + channelEvent.getDescription() +

@@ -19,8 +19,11 @@
 
 package io.github.dsheirer.source.tuner.manager;
 
-import io.github.dsheirer.gui.preference.tuner.RspDuoSelectionMode;
+import com.google.common.eventbus.Subscribe;
+import io.github.dsheirer.eventbus.MyEventBus;
 import io.github.dsheirer.module.decode.SimulatedNoise;
+import io.github.dsheirer.gui.settings.tuner.RspDuoSelectionMode;
+import io.github.dsheirer.settings.SettingsType;
 import io.github.dsheirer.libusb.LibUsb;
 import io.github.dsheirer.libusb.UsbContext;
 import io.github.dsheirer.libusb.UsbDeviceInfo;
@@ -28,8 +31,8 @@ import io.github.dsheirer.libusb.UsbException;
 import io.github.dsheirer.libusb.UsbHotplug;
 import io.github.dsheirer.libusb.UsbHotplugListener;
 import io.github.dsheirer.libusb.UsbLogLevel;
-import io.github.dsheirer.preference.UserPreferences;
-import io.github.dsheirer.preference.source.ChannelizerType;
+import io.github.dsheirer.settings.Settings;
+import io.github.dsheirer.settings.source.ChannelizerType;
 import io.github.dsheirer.sdrplay.DeviceInfo;
 import io.github.dsheirer.sdrplay.SDRplay;
 import io.github.dsheirer.sdrplay.SDRplayException;
@@ -70,7 +73,7 @@ import org.slf4j.LoggerFactory;
 public class TunerManager implements IDiscoveredTunerStatusListener
 {
     private static final Logger mLog = LoggerFactory.getLogger(TunerManager.class);
-    private final UserPreferences mUserPreferences;
+    private final Settings mSettings;
     private final DiscoveredTunerModel mDiscoveredTunerModel;
     private final TunerConfigurationManager mTunerConfigurationManager;
     private final TunerPlanner mTunerPlanner;
@@ -85,15 +88,15 @@ public class TunerManager implements IDiscoveredTunerStatusListener
 
     /**
      * Constructs an instance
-     * @param userPreferences for preferences
+     * @param settings for preferences
      */
-    public TunerManager(UserPreferences userPreferences)
+    public TunerManager(Settings settings)
     {
-        mUserPreferences = userPreferences;
-        mTunerConfigurationManager = new TunerConfigurationManager(userPreferences);
+        mSettings = settings;
+        mTunerConfigurationManager = new TunerConfigurationManager(settings);
         mDiscoveredTunerModel = new DiscoveredTunerModel(mTunerConfigurationManager);
-        mTunerPlanner = new TunerPlanner(mDiscoveredTunerModel, userPreferences.getDirectoryPreference());
-        mDecodeQualityReporter = new DecodeQualityReporter(mDiscoveredTunerModel, userPreferences.getTunerPreference());
+        mTunerPlanner = new TunerPlanner(mDiscoveredTunerModel, settings.getDirectorySettings());
+        mDecodeQualityReporter = new DecodeQualityReporter(mDiscoveredTunerModel, settings.getTunerSettings());
     }
 
     /**
@@ -144,10 +147,35 @@ public class TunerManager implements IDiscoveredTunerStatusListener
 
         discoverRecordingTuners();
         discoverNetworkTuners();
+        MyEventBus.getGlobalEventBus().register(this);
         mTunerPlanner.start();
-        mDecodeQualityReporter.start();
-        SimulatedNoise.start(mUserPreferences.getDirectoryPreference().getDirectoryConfiguration()
+        if(mSettings.getTunerSettings().isDecodeQualityLogging())
+        {
+            mDecodeQualityReporter.start();
+        }
+        SimulatedNoise.start(mSettings.getDirectorySettings().getDirectoryConfiguration()
             .resolve("simulated_noise.request"));
+    }
+
+    /**
+     * Starts or stops decode quality logging when that setting changes.
+     */
+    @Subscribe
+    public void settingsUpdated(SettingsType settingsType)
+    {
+        if(settingsType != SettingsType.TUNER)
+        {
+            return;
+        }
+
+        if(mSettings.getTunerSettings().isDecodeQualityLogging())
+        {
+            mDecodeQualityReporter.start();
+        }
+        else
+        {
+            mDecodeQualityReporter.stop();
+        }
     }
 
     /**
@@ -157,6 +185,7 @@ public class TunerManager implements IDiscoveredTunerStatusListener
     {
         //Stop hotplug detection first so that no tuner is added or removed while the tuners are released
         mHotplugEventSupport.stop();
+        MyEventBus.getGlobalEventBus().unregister(this);
         SimulatedNoise.stop();
         mDecodeQualityReporter.stop();
         mTunerPlanner.stop();
@@ -296,7 +325,7 @@ public class TunerManager implements IDiscoveredTunerStatusListener
             return null;
         }
 
-        ChannelizerType channelizerType = mUserPreferences.getTunerPreference().getChannelizerType();
+        ChannelizerType channelizerType = mSettings.getTunerSettings().getChannelizerType();
         return new DiscoveredUSBTuner(tunerClass, device.busNumber(), UsbPortAddress.of(device), channelizerType);
     }
 
@@ -351,8 +380,8 @@ public class TunerManager implements IDiscoveredTunerStatusListener
      */
     private void discoverSdrPlayTuners()
     {
-        ChannelizerType channelizerType = mUserPreferences.getTunerPreference().getChannelizerType();
-        RspDuoSelectionMode duoSelectionMode = mUserPreferences.getTunerPreference().getRspDuoTunerMode();
+        ChannelizerType channelizerType = mSettings.getTunerSettings().getChannelizerType();
+        RspDuoSelectionMode duoSelectionMode = mSettings.getTunerSettings().getRspDuoTunerMode();
 
         if(!SDRplay.isInstalled())
         {
@@ -441,7 +470,7 @@ public class TunerManager implements IDiscoveredTunerStatusListener
             if(tunerConfiguration instanceof RecordingTunerConfiguration recordingTunerConfiguration)
             {
                 DiscoveredRecordingTuner discoveredRecordingTuner =
-                        new DiscoveredRecordingTuner(mUserPreferences, recordingTunerConfiguration);
+                        new DiscoveredRecordingTuner(mSettings, recordingTunerConfiguration);
 
                 discoveredRecordingTuner.addTunerStatusListener(this);
                 discoveredRecordingTuner.setEnabled(false);
@@ -468,7 +497,7 @@ public class TunerManager implements IDiscoveredTunerStatusListener
             if(tunerConfiguration instanceof NetworkTunerConfiguration networkTunerConfiguration)
             {
                 DiscoveredNetworkTuner discoveredNetworkTuner =
-                        new DiscoveredNetworkTuner(mUserPreferences, networkTunerConfiguration);
+                        new DiscoveredNetworkTuner(mSettings, networkTunerConfiguration);
 
                 discoveredNetworkTuner.addTunerStatusListener(this);
                 discoveredNetworkTuner.setEnabled(false);
@@ -731,6 +760,10 @@ public class TunerManager implements IDiscoveredTunerStatusListener
                         if(source != null)
                         {
                             source.setTunerName(discoveredTuner.getTuner().getPreferredName());
+                            source.setNoiseFloorEstimator(discoveredTuner.getTuner().getTunerController()
+                                .getNoiseFloorEstimator());
+                            source.setChannelRotationHold(discoveredTuner.getTuner().getTunerController()
+                                ::isChannelRotationHeld);
                             return source;
                         }
                     }
@@ -760,6 +793,10 @@ public class TunerManager implements IDiscoveredTunerStatusListener
                         if(source != null)
                         {
                             source.setTunerName(discoveredTuner.getTuner().getPreferredName());
+                            source.setNoiseFloorEstimator(discoveredTuner.getTuner().getTunerController()
+                                .getNoiseFloorEstimator());
+                            source.setChannelRotationHold(discoveredTuner.getTuner().getTunerController()
+                                ::isChannelRotationHeld);
                         }
                     }
                     catch(Exception e)

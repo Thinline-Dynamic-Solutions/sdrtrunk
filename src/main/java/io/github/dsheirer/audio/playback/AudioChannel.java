@@ -25,12 +25,13 @@ import io.github.dsheirer.audio.AudioSegment;
 import io.github.dsheirer.eventbus.MyEventBus;
 import io.github.dsheirer.identifier.IdentifierCollection;
 import io.github.dsheirer.identifier.IdentifierUpdateNotification;
-import io.github.dsheirer.preference.PreferenceType;
-import io.github.dsheirer.preference.UserPreferences;
+import io.github.dsheirer.settings.SettingsType;
+import io.github.dsheirer.settings.Settings;
 import io.github.dsheirer.sample.Broadcaster;
 import io.github.dsheirer.sample.Listener;
 import java.util.Arrays;
 import java.util.concurrent.LinkedTransferQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
@@ -56,15 +57,21 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
     private final AudioBuffer mAudioBuffer = new AudioBuffer();
     private final Broadcaster<AudioEvent> mAudioEventBroadcaster = new Broadcaster<>();
     private final LinkedTransferQueue<AudioSegment> mAudioSegmentQueue = new LinkedTransferQueue<>();
-    private final UserPreferences mUserPreferences;
+    private final Settings mSettings;
     private final String mChannelName;
+    private final AtomicInteger mPeakLevelBits = new AtomicInteger();
 
-    private AudioSegment mCurrentAudioSegment;
+    private volatile AudioSegment mCurrentAudioSegment;
     private Listener<IdentifierCollection> mIdentifierCollectionListener;
     private boolean mDropDuplicates;
     private boolean mMetadataSent = false;
     private boolean mMuted;
     private boolean mDisabled;
+    private volatile TalkgroupHold mHold;
+    private Listener<TalkgroupHold> mHoldListener;
+    private volatile Runnable mPlaybackListener;
+    private volatile ReplaySource mPendingReplay;
+    private volatile ReplaySource mReplay;
     private float[] mAudioSegmentStartTone;
     private float[] mAudioSegmentDropTone;
     private int mCurrentBufferIndex = -1;
@@ -73,12 +80,12 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
     /**
      * Constructs an instance
      */
-    public AudioChannel(UserPreferences userPreferences, String channelName)
+    public AudioChannel(Settings settings, String channelName)
     {
-        mUserPreferences = userPreferences;
+        mSettings = settings;
         mChannelName = channelName;
 
-        mDropDuplicates = mUserPreferences.getCallManagementPreference().isDuplicatePlaybackSuppressionEnabled();
+        mDropDuplicates = mSettings.getCallManagementSettings().isDuplicatePlaybackSuppressionEnabled();
         updateToneInsertionAudioClips();
 
         //Register to receive preference update notifications so we can update the preference items
@@ -102,6 +109,114 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
                 segment.decrementConsumerCount();
                 segment = mAudioSegmentQueue.poll();
             }
+        }
+    }
+
+    /**
+     * Hold talkgroup for this channel, or null.  While a talkgroup is held, only calls to the talkgroup play on this
+     * channel, including calls that are otherwise flagged as do-not-monitor.  The audio playback manager is
+     * responsible for steering calls to the channel; use {@link AudioPlaybackManager#setHold(int, TalkgroupHold)}.
+     */
+    public TalkgroupHold getHold()
+    {
+        return mHold;
+    }
+
+    /**
+     * Sets or clears (null) the hold talkgroup.  A call that is playing and doesn't match the hold talkgroup stops
+     * at the next audio interval.
+     */
+    void setHold(TalkgroupHold hold)
+    {
+        mHold = hold;
+
+        Listener<TalkgroupHold> listener = mHoldListener;
+
+        if(listener != null)
+        {
+            listener.receive(hold);
+        }
+    }
+
+    /**
+     * Registers a single listener to be notified when the hold talkgroup is set (non-null) or cleared (null).
+     */
+    public void setHoldListener(Listener<TalkgroupHold> listener)
+    {
+        mHoldListener = listener;
+    }
+
+    /**
+     * Indicates if the audio segment is allowed on this channel by the hold talkgroup.
+     */
+    public boolean isAllowedByHold(AudioSegment audioSegment)
+    {
+        TalkgroupHold hold = mHold;
+        return hold == null || hold.matches(audioSegment);
+    }
+
+    /**
+     * Indicates if this channel is currently playing (or about to play) a call to its hold talkgroup.
+     */
+    boolean isPlayingHeldTalkgroup()
+    {
+        TalkgroupHold hold = mHold;
+        AudioSegment current = mCurrentAudioSegment;
+        return hold != null && current != null && hold.matches(current);
+    }
+
+    /**
+     * Registers a single listener to be notified when this channel starts or stops playing a call audio segment or a
+     * replay.  The listener reads the state from {@link #getCurrentAudioSegment()} and {@link #getReplay()}.  Notified
+     * on the audio playback thread.  Used by the audio playback manager.
+     */
+    void setPlaybackListener(Runnable listener)
+    {
+        mPlaybackListener = listener;
+    }
+
+    /**
+     * Replays the recorded call on this channel.  The replay takes over the channel at the next audio interval: a
+     * call that is playing is dropped and a replay that is playing is stopped.  Calls queued for the channel play
+     * after the replay finishes.  Use {@link AudioPlaybackManager#replay(ReplaySource)}.
+     */
+    void startReplay(ReplaySource replay)
+    {
+        mPendingReplay = replay;
+    }
+
+    /**
+     * Replay that is playing on this channel, or null.
+     */
+    public ReplaySource getReplay()
+    {
+        return mReplay;
+    }
+
+    /**
+     * Indicates if this channel is replaying (or about to replay) a recorded call.
+     */
+    public boolean isReplaying()
+    {
+        ReplaySource replay = mReplay;
+        return mPendingReplay != null || (replay != null && !replay.isFinished());
+    }
+
+    /**
+     * Audio segment that this channel is currently playing, or null.
+     */
+    public AudioSegment getCurrentAudioSegment()
+    {
+        return mCurrentAudioSegment;
+    }
+
+    private void notifyPlayback()
+    {
+        Runnable listener = mPlaybackListener;
+
+        if(listener != null)
+        {
+            listener.run();
         }
     }
 
@@ -153,7 +268,7 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
      */
     public boolean hasAudioSegment()
     {
-        return mCurrentAudioSegment != null;
+        return mCurrentAudioSegment != null || mReplay != null;
     }
 
     /**
@@ -174,18 +289,73 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
      */
     public float[] getAudio()
     {
-        if(mAudioBuffer.isFull())
-        {
-            float[] audio = mAudioBuffer.get();
+        float[] audio = getNextAudio();
 
+        if(audio != null)
+        {
+            updatePeakLevel(audio);
+
+            //Muted channels return silence.  The peak level is measured before muting so that the display can still
+            //show that the muted channel has audio.
             if(isMuted())
             {
                 return new float[SAMPLES_PER_INTERVAL];
             }
-            else
+        }
+
+        return audio;
+    }
+
+    /**
+     * Peak absolute sample value of the audio provided by this channel since the last call to this method, measured
+     * before muting.  The audio output pulls audio ahead of playback, so this leads what is heard by the playback
+     * device buffer latency.  Thread safe.
+     * @return peak level in the range 0.0 to 1.0 (or higher, if the audio is clipping) and resets it to zero.
+     */
+    public float getAndResetPeakLevel()
+    {
+        return Float.intBitsToFloat(mPeakLevelBits.getAndSet(0));
+    }
+
+    /**
+     * Updates the peak level with the maximum absolute sample value of the audio buffer.
+     */
+    private void updatePeakLevel(float[] audio)
+    {
+        float peak = 0.0f;
+
+        for(float sample: audio)
+        {
+            float magnitude = Math.abs(sample);
+
+            if(magnitude > peak)
             {
-                return audio;
+                peak = magnitude;
             }
+        }
+
+        final float bufferPeak = peak;
+
+        //Non-negative float bit patterns sort the same as the float values
+        mPeakLevelBits.accumulateAndGet(Float.floatToIntBits(bufferPeak), Math::max);
+    }
+
+    /**
+     * Next interval of audio from the audio buffer or the current audio segment, before muting.
+     * @return audio or null
+     */
+    private float[] getNextAudio()
+    {
+        float[] replayAudio = getReplayAudio();
+
+        if(replayAudio != null)
+        {
+            return replayAudio;
+        }
+
+        if(mAudioBuffer.isFull())
+        {
+            return mAudioBuffer.get();
         }
 
         if(mCurrentAudioSegment == null)
@@ -249,10 +419,54 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
             audio = mAudioBuffer.flush();
         }
 
-        //Finally, if we have buffer audio and we're muted, return silence
-        if(isMuted() && audio != null)
+        return audio;
+    }
+
+    /**
+     * Starts a pending replay and provides the next replay audio.  Audio thread.
+     * @return replay audio, or null when no replay is playing (normal call playback continues)
+     */
+    private float[] getReplayAudio()
+    {
+        ReplaySource pending = mPendingReplay;
+
+        if(pending != null)
         {
-            audio = new float[SAMPLES_PER_INTERVAL];
+            mPendingReplay = null;
+
+            if(mReplay != null)
+            {
+                mReplay.stop();
+            }
+
+            //The replay takes over the channel: drop the buffered audio and the call that is playing
+            mAudioBuffer.flush();
+
+            if(mCurrentAudioSegment != null)
+            {
+                disposeCurrentAudioSegment();
+                clearMetadata();
+            }
+
+            mReplay = pending;
+            notifyPlayback();
+            notify(AudioEvent.Type.REPLAY_STARTED);
+        }
+
+        ReplaySource replay = mReplay;
+
+        if(replay == null)
+        {
+            return null;
+        }
+
+        float[] audio = replay.next();
+
+        if(audio == null)
+        {
+            mReplay = null;
+            notifyPlayback();
+            notify(AudioEvent.Type.REPLAY_STOPPED);
         }
 
         return audio;
@@ -298,7 +512,20 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
      */
     private boolean isThrowaway(AudioSegment audioSegment)
     {
-        return audioSegment != null && (audioSegment.isDoNotMonitor() || mDropDuplicates && (audioSegment.isDuplicate()));
+        if(audioSegment == null)
+        {
+            return false;
+        }
+
+        TalkgroupHold hold = mHold;
+
+        if(hold != null)
+        {
+            //A held talkgroup plays even when do-not-monitor, and nothing else plays on a held channel
+            return !hold.matches(audioSegment) || (mDropDuplicates && audioSegment.isDuplicate());
+        }
+
+        return audioSegment.isDoNotMonitor() || mDropDuplicates && (audioSegment.isDuplicate());
     }
 
     /**
@@ -344,24 +571,33 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
     {
 
         MyEventBus.getGlobalEventBus().unregister(this);
+        ReplaySource replay = mReplay;
+
+        if(replay != null)
+        {
+            replay.stop();
+        }
+
         disposeCurrentAudioSegment();
         mAudioEventBroadcaster.clear();
         mIdentifierCollectionListener = null;
+        mHoldListener = null;
+        mPlaybackListener = null;
     }
 
     /**
      * Guava event bus notifications that the preferences have been updated, so that we can update audio segment tones.
      */
     @Subscribe
-    public void preferenceUpdated(PreferenceType preferenceType)
+    public void settingsUpdated(SettingsType settingsType)
     {
-        if(preferenceType == PreferenceType.PLAYBACK)
+        if(settingsType == SettingsType.PLAYBACK)
         {
             updateToneInsertionAudioClips();
         }
-        else if(preferenceType == PreferenceType.DUPLICATE_CALL_DETECTION)
+        else if(settingsType == SettingsType.DUPLICATE_CALL_DETECTION)
         {
-            mDropDuplicates = mUserPreferences.getCallManagementPreference().isDuplicatePlaybackSuppressionEnabled();
+            mDropDuplicates = mSettings.getCallManagementSettings().isDuplicatePlaybackSuppressionEnabled();
         }
     }
 
@@ -394,8 +630,8 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
      */
     private void updateToneInsertionAudioClips()
     {
-        mAudioSegmentStartTone = mUserPreferences.getPlaybackPreference().getStartTone();
-        mAudioSegmentDropTone = mUserPreferences.getPlaybackPreference().getDropTone();;
+        mAudioSegmentStartTone = mSettings.getPlaybackSettings().getStartTone();
+        mAudioSegmentDropTone = mSettings.getPlaybackSettings().getDropTone();;
     }
 
     /**
@@ -457,6 +693,7 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
             mCurrentAudioSegment.decrementConsumerCount();
             mCurrentAudioSegment.removeIdentifierUpdateNotificationListener(this);
             mCurrentAudioSegment = null;
+            notifyPlayback();
         }
     }
 
@@ -494,6 +731,7 @@ public class AudioChannel implements Listener<IdentifierUpdateNotification>
 
         if(audioSegment != null)
         {
+            notifyPlayback();
             mCurrentAudioSegment.addIdentifierUpdateNotificationListener(this);
             broadcast(mCurrentAudioSegment.getIdentifierCollection());
         }

@@ -20,8 +20,10 @@
 package io.github.dsheirer.gui.preference.thinline;
 
 import io.github.dsheirer.audio.broadcast.thinline.ThinlineRadioSocket;
-import io.github.dsheirer.preference.UserPreferences;
+import io.github.dsheirer.gui.settings.SettingsPage;
+import io.github.dsheirer.gui.settings.SettingsPageType;
 import io.github.dsheirer.preference.thinline.ThinlineRadioPreference;
+import io.github.dsheirer.settings.Settings;
 import io.github.dsheirer.util.ThreadPool;
 import java.util.function.Consumer;
 import javafx.application.Platform;
@@ -43,22 +45,16 @@ import org.controlsfx.control.ToggleSwitch;
 /**
  * User preference editor for the Thinline Radio site-health report.
  */
-public class ThinlineRadioPreferenceEditor extends HBox
+public class ThinlineRadioPreferenceEditor extends SettingsPage
 {
     private final ThinlineRadioPreference mPreference;
     private GridPane mEditorPane;
 
-    public ThinlineRadioPreferenceEditor(UserPreferences userPreferences)
+    public ThinlineRadioPreferenceEditor(Settings settings)
     {
-        mPreference = userPreferences.getThinlineRadioPreference();
-        setMaxWidth(Double.MAX_VALUE);
-
-        VBox box = new VBox();
-        box.setMaxHeight(Double.MAX_VALUE);
-        box.setMaxWidth(Double.MAX_VALUE);
-        box.getChildren().add(getEditorPane());
-        HBox.setHgrow(box, Priority.ALWAYS);
-        getChildren().add(box);
+        super(SettingsPageType.THINLINE_RADIO, settings);
+        mPreference = settings.getThinlineRadioSettings();
+        addContent(getEditorPane());
     }
 
     private GridPane getEditorPane()

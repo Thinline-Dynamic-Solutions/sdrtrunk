@@ -22,6 +22,7 @@ package io.github.dsheirer.module.decode.nxdn;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlProperty;
 import io.github.dsheirer.module.decode.DecoderType;
+import io.github.dsheirer.module.decode.config.AccessCodeFilter;
 import io.github.dsheirer.module.decode.config.DecodeConfigJMBE;
 import io.github.dsheirer.module.decode.nxdn.channel.ChannelFrequency;
 import io.github.dsheirer.module.decode.nxdn.layer3.proprietary.Encoding;
@@ -35,12 +36,21 @@ import java.util.List;
  */
 public class DecodeConfigNXDN extends DecodeConfigJMBE
 {
+    public static final int RAN_MAXIMUM = 63;
     private int mTrafficChannelPoolSize = TRAFFIC_CHANNEL_LIMIT_DEFAULT;
     private boolean mIgnoreDataCalls = false;
     private boolean mIgnoreEncryptedCalls = false;
+    private AccessCodeFilter mRanFilter = new AccessCodeFilter(AccessCodeFilter.Format.DECIMAL);
 
-    private static final ChannelSpecification CHANNEL_4800 = new ChannelSpecification(12000.0, 6250, 3000.0, 3125.0);
-    private static final ChannelSpecification CHANNEL_9600 = new ChannelSpecification(24000.0, 12500, 5200.0, 6250.0);
+    //NXDN 4800 and Type-D pass and stop.  The 600 Hz transition takes 41 taps at 12 kHz in place of 189 for 3000/3125,
+    //and decodes as well or better at 4 to 25 dB SNR, at carrier offsets to +/-1 kHz and against a neighbor 6.25 kHz
+    //away.  Past about 1.5 kHz of offset the decoder fails with any filter width.
+    private static final ChannelSpecification CHANNEL_4800 = new ChannelSpecification(12000.0, 6250, 2800.0, 3400.0,
+        NXDNDecoder.getChannelFilter(12000.0, 2800.0, 3400.0,
+            TransmissionMode.M4800.getSymbolRate()));
+    private static final ChannelSpecification CHANNEL_9600 = new ChannelSpecification(24000.0, 12500, 5200.0, 6250.0,
+        NXDNDecoder.getChannelFilter(24000.0, 5200.0, 6250.0,
+            TransmissionMode.M9600.getSymbolRate()));
     private TransmissionMode mTransmissionMode = TransmissionMode.M4800;
     private List<ChannelFrequency> mChannelMap = new ArrayList<>();
     private Encoding mEncoding = Encoding.UTF8;
@@ -134,6 +144,34 @@ public class DecodeConfigNXDN extends DecodeConfigJMBE
     public void setIgnoreEncryptedCalls(boolean ignore)
     {
         mIgnoreEncryptedCalls = ignore;
+    }
+
+    /**
+     * Radio Access Number (RAN) filter for the channel.
+     */
+    @JacksonXmlProperty(isAttribute = false, localName = "ran_filter")
+    public AccessCodeFilter getRanFilter()
+    {
+        return mRanFilter;
+    }
+
+    /**
+     * Sets the Radio Access Number (RAN) filter for the channel.
+     * @param ranFilter to apply, or null to remove the filter.
+     */
+    public void setRanFilter(AccessCodeFilter ranFilter)
+    {
+        mRanFilter = ranFilter != null ? ranFilter : new AccessCodeFilter(AccessCodeFilter.Format.DECIMAL);
+    }
+
+    /**
+     * RAN filter to apply when decoding, or null when the filter doesn't apply: the RAN isn't decoded in Type-D mode,
+     * so a filter would have no effect there.
+     */
+    @JsonIgnore
+    public AccessCodeFilter getEffectiveRanFilter()
+    {
+        return getTransmissionMode() == TransmissionMode.TYPE_D ? null : getRanFilter();
     }
 
     /**
