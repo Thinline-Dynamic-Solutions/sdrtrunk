@@ -31,6 +31,7 @@ import io.github.dsheirer.audio.broadcast.AbstractAudioBroadcaster;
 import io.github.dsheirer.audio.broadcast.AudioRecording;
 import io.github.dsheirer.audio.broadcast.BroadcastEvent;
 import io.github.dsheirer.audio.broadcast.BroadcastState;
+import io.github.dsheirer.audio.broadcast.activity.StreamStatus;
 import io.github.dsheirer.audio.broadcast.rdioscanner.FormField;
 import io.github.dsheirer.audio.broadcast.rdioscanner.RdioScannerBuilder;
 import io.github.dsheirer.identifier.Identifier;
@@ -57,6 +58,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -79,12 +82,17 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
     // Both attempts together stay under the server's 15 second wait for a requested upload.
     private static final int UPLOAD_ATTEMPTS = 2;
     private static final Duration UPLOAD_TIMEOUT = Duration.ofSeconds(6);
+    // A channel that falls behind can leave a segment that never completes or drops. Its call.started would hold
+    // the talkgroup on the server, so a segment with no audio for this long is cancelled.
+    static final long LOST_SEGMENT_MS = 30_000;
+    private static final long MAINTENANCE_INTERVAL_SECONDS = 5;
 
     private final HttpClient mHttpClient = newHttpClient();
     private final Map<AudioSegment, String> mStarted = new ConcurrentHashMap<>();
     private final Map<String, Held> mHeld = new ConcurrentHashMap<>();
     private final AtomicBoolean mRunning = new AtomicBoolean();
     private final AtomicBoolean mStopped = new AtomicBoolean();
+    private ScheduledFuture<?> mMaintenance;
     private final Runnable mOnReady = this::announce;
     private final Runnable mOnClosed = this::uploadHeld;
     private final ThinlineRadioEndpoint mEndpoint = new ThinlineRadioEndpoint(COMMANDS, mOnReady, mOnClosed);
@@ -148,6 +156,8 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
         mLog.info("Thinline Radio Core [{}] starting system={}", getBroadcastConfiguration().getName(),
             getBroadcastConfiguration().getSystemID());
         connect();
+        mMaintenance = ThreadPool.SCHEDULED.scheduleAtFixedRate(this::cancelLostStarts, MAINTENANCE_INTERVAL_SECONDS,
+            MAINTENANCE_INTERVAL_SECONDS, TimeUnit.SECONDS);
     }
 
     @Override
@@ -159,6 +169,11 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
         }
         mRunning.set(false);
         LIVE.remove(this);
+        if(mMaintenance != null)
+        {
+            mMaintenance.cancel(false);
+            mMaintenance = null;
+        }
         // Uploading here used to run on the window thread. Switching the stream calls stop() from
         // that thread, and each held file is a blocking HTTP post, so the window froze and died.
         List<String> pending = List.copyOf(mHeld.keySet());
@@ -235,6 +250,38 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
         sendCancelled(recordingId);
     }
 
+    /**
+     * Cancels announced calls whose segment stopped getting audio without completing or dropping.
+     */
+    void cancelLostStarts()
+    {
+        try
+        {
+            long now = System.currentTimeMillis();
+            for(Map.Entry<AudioSegment, String> entry: List.copyOf(mStarted.entrySet()))
+            {
+                AudioSegment segment = entry.getKey();
+                if(segmentLost(segment.getEndTimestamp(), now) && mStarted.remove(segment, entry.getValue()))
+                {
+                    BY_RECORDING.remove(entry.getValue());
+                    mLog.warn("Thinline Radio Core [{}] call cancelled, no audio for {}ms recordingId={} tg={} complete={}",
+                        getBroadcastConfiguration().getName(), now - segment.getEndTimestamp(), entry.getValue(),
+                        talkgroup(segment.getIdentifierCollection()), segment.isComplete());
+                    sendCancelled(entry.getValue());
+                }
+            }
+        }
+        catch(Throwable t)
+        {
+            mLog.warn("Thinline Radio Core lost call check failed", t);
+        }
+    }
+
+    static boolean segmentLost(long lastAudio, long now)
+    {
+        return lastAudio > 0 && now - lastAudio >= LOST_SEGMENT_MS;
+    }
+
     @Override
     public void receive(AudioRecording audioRecording)
     {
@@ -260,12 +307,15 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
 
         if(!mEndpoint.isReady())
         {
+            audioRecording.setStatus(this, StreamStatus.PENDING,
+                "Waiting for Thinline Radio to connect (" + getBroadcastState() + ")");
             mLog.warn("Thinline Radio Core [{}] holding call offline recordingId={} tg={} radio={} durationMs={}",
                 getBroadcastConfiguration().getName(), recordingId, talkgroup, radioId,
                 audioRecording.getRecordingLength());
             return;
         }
 
+        audioRecording.setStatus(this, StreamStatus.PENDING, null);
         mLog.info("Thinline Radio Core [{}] call ready recordingId={} tg={} radio={} durationMs={} quality={}",
             getBroadcastConfiguration().getName(), recordingId, talkgroup, radioId,
             audioRecording.getRecordingLength(), held.quality);
@@ -442,7 +492,7 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
             return false;
         }
         held.stage = Stage.DONE;
-        held.recording.release(this);
+        held.recording.setStatus(this, StreamStatus.DUPLICATE, "Thinline Radio kept another copy of this call");
         return true;
     }
 
@@ -461,6 +511,7 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
             }
             held.stage = Stage.UPLOADING;
         }
+        held.recording.setStatus(this, StreamStatus.UPLOADING, null);
 
         byte[] audio = null;
         try
@@ -527,6 +578,8 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
         incrementErrorAudioCount();
         broadcast(new BroadcastEvent(this, BroadcastEvent.Event.BROADCASTER_ERROR_COUNT_CHANGE));
         held.stage = Stage.HELD;
+        // PENDING (not ERROR): a final status would release the recording file while Core still holds it.
+        held.recording.setStatus(this, StreamStatus.PENDING, "Upload failed - waiting for Thinline Radio");
         mLog.warn("Thinline Radio Core [{}] upload gave up recordingId={} tg={} - notifying server",
             getBroadcastConfiguration().getName(), recordingId, held.talkgroup);
         sendUploadFailed(recordingId);
@@ -582,7 +635,8 @@ public class ThinlineRadioCoreBroadcaster extends AbstractAudioBroadcaster<Thinl
         held.stage = Stage.DONE;
         mHeld.remove(recordingId);
         BY_RECORDING.remove(recordingId);
-        held.recording.release(this);
+        // SENT is final and releases the recording for deletion.
+        held.recording.setStatus(this, StreamStatus.SENT, null);
     }
 
     private ObjectNode baseReport(String type, String recordingId, IdentifierCollection identifiers, long start, long duration)
