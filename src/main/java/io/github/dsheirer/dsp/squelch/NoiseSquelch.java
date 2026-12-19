@@ -47,7 +47,7 @@ public class NoiseSquelch implements INoiseSquelchController
     public static final int VARIANCE_CALCULATION_WINDOW_MILLISECONDS = 10;
     public static final float DEFAULT_NOISE_OPEN_THRESHOLD = 0.1f;
     public static final float DEFAULT_NOISE_CLOSE_THRESHOLD = 0.19f;
-    public static final float MINIMUM_NOISE_THRESHOLD = 0.1f;
+    public static final float MINIMUM_NOISE_THRESHOLD = 0.02f;
     public static final float MAXIMUM_NOISE_THRESHOLD = 0.5f;
     private static final int HIGH_PASS_FILTER_CUTOFF = 3000;
     private static final int HIGH_PASS_FILTER_LENGTH = 31;
