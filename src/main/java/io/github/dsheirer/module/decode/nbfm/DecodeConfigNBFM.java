@@ -37,6 +37,12 @@ import java.util.List;
  */
 public class DecodeConfigNBFM extends DecodeConfigAnalog
 {
+    /**
+     * Longest call hold time, in milliseconds.
+     */
+    public static final int MAXIMUM_CALL_HOLD_MILLISECONDS = 10_000;
+
+    private int mCallHoldMilliseconds = 0;
     private boolean mAudioFilter = true;
     private boolean mAudioALC = false;
     private boolean mCtcssFineResolution = false;
@@ -242,6 +248,30 @@ public class DecodeConfigNBFM extends DecodeConfigAnalog
             throw new IllegalArgumentException("Squelch hysteresis close threshold is out of range: " + close);
         }
         mSquelchHysteresisCloseThreshold = close;
+    }
+
+    /**
+     * Time that a call is held open after the signal drops.  A transmission that starts within this time continues the
+     * same call (and recording) instead of starting a new one.
+     * @return hold time in milliseconds, 0 (default) to end the call as soon as the signal drops.
+     */
+    @JacksonXmlProperty(isAttribute = true, localName = "callHoldMilliseconds")
+    public int getCallHoldMilliseconds()
+    {
+        return mCallHoldMilliseconds;
+    }
+
+    /**
+     * Sets the time that a call is held open after the signal drops.
+     * @param milliseconds in range 0 (off) to 10,000
+     */
+    public void setCallHoldMilliseconds(int milliseconds)
+    {
+        if(milliseconds < 0 || milliseconds > MAXIMUM_CALL_HOLD_MILLISECONDS)
+        {
+            throw new IllegalArgumentException("Call hold time is out of range: " + milliseconds);
+        }
+        mCallHoldMilliseconds = milliseconds;
     }
 
      /**

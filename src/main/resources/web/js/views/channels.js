@@ -60,6 +60,8 @@ const FIELD_LABELS = {
   audioALC: ['Audio level control (ALC)'],
   audioFilter: ['Audio filter'],
   ctcssFineResolution: ['CTCSS fine resolution'],
+  callHoldMilliseconds: ['Call hold time (milliseconds)',
+    'Keeps short breaks in the same recording, 0 to 10000. 0 is off'],
   squelchDecoder: ['Squelch tones (CTCSS/DCS)', 'As JSON'],
   squelchNoiseOpenThreshold: ['Squelch noise open threshold'],
   squelchNoiseCloseThreshold: ['Squelch noise close threshold'],

@@ -88,6 +88,7 @@ public class NBFMConfigurationEditor extends ChannelConfigurationEditor
     private ComboBox<SquelchDecoderConfig.SquelchType> mSquelchTypeCombo;
     private ComboBox<CTCSSCode> mCtcssCodeCombo;
     private ComboBox<DCSCode> mDcsCodeCombo;
+    private Spinner<Double> mCallHoldSpinner;
 
     /**
      * Constructs an instance
@@ -234,6 +235,15 @@ public class NBFMConfigurationEditor extends ChannelConfigurationEditor
             GridPane.setConstraints(mDcsCodeCombo, 4, 2);
             gridPane.getChildren().add(mDcsCodeCombo);
 
+            // Call hold time
+            Label callHoldLabel = new Label("Call Hold Time (seconds)");
+            callHoldLabel.setLabelFor(getCallHoldSpinner());
+            GridPane.setHalignment(callHoldLabel, HPos.RIGHT);
+            GridPane.setConstraints(callHoldLabel, 0, 3);
+            gridPane.getChildren().add(callHoldLabel);
+            GridPane.setConstraints(getCallHoldSpinner(), 1, 3);
+            gridPane.getChildren().add(getCallHoldSpinner());
+
             mDecoderPane.setContent(gridPane);
 
             //Special handling - the pill button doesn't like to set a selected state if the pane is not expanded,
@@ -248,6 +258,26 @@ public class NBFMConfigurationEditor extends ChannelConfigurationEditor
         }
 
         return mDecoderPane;
+    }
+
+    /**
+     * Spinner for the time that a call is held open after the signal drops.
+     */
+    private Spinner<Double> getCallHoldSpinner()
+    {
+        if(mCallHoldSpinner == null)
+        {
+            mCallHoldSpinner = new Spinner<>(new SpinnerValueFactory.DoubleSpinnerValueFactory(0.0,
+                DecodeConfigNBFM.MAXIMUM_CALL_HOLD_MILLISECONDS / 1000.0, 0.0, 0.5));
+            mCallHoldSpinner.setDisable(true);
+            mCallHoldSpinner.setPrefWidth(100);
+            mCallHoldSpinner.setTooltip(new Tooltip("Keeps the call open this long after the signal drops, so that a " +
+                "short break doesn't start a new recording.  Recordings finish this much later.  0 is off."));
+            mCallHoldSpinner.valueProperty()
+                .addListener((observable, oldValue, newValue) -> modifiedProperty().set(true));
+        }
+
+        return mCallHoldSpinner;
     }
 
     private ComboBox<DeemphasisMode> getDeemphasisCombo()
@@ -583,6 +613,9 @@ public class NBFMConfigurationEditor extends ChannelConfigurationEditor
             getCtcssFineResolutionEnable().setDisable(false);
             getCtcssFineResolutionEnable().setSelected(decodeConfigNBFM.isCtcssFineResolution());
 
+            getCallHoldSpinner().setDisable(false);
+            getCallHoldSpinner().getValueFactory().setValue(decodeConfigNBFM.getCallHoldMilliseconds() / 1000.0);
+
             getDeemphasisCombo().setValue(decodeConfigNBFM.getDeemphasis());
 
             List<SquelchDecoderConfig> savedSquelchDecoders = decodeConfigNBFM.getSquelchDecoders();
@@ -638,6 +671,9 @@ public class NBFMConfigurationEditor extends ChannelConfigurationEditor
             getCtcssFineResolutionEnable().setDisable(true);
             getCtcssFineResolutionEnable().setSelected(false);
 
+            getCallHoldSpinner().setDisable(true);
+            getCallHoldSpinner().getValueFactory().setValue(0.0);
+
             getDeemphasisCombo().setValue(DeemphasisMode.NONE);
             resetSquelchCodes();
         }
@@ -677,6 +713,8 @@ public class NBFMConfigurationEditor extends ChannelConfigurationEditor
         config.setAudioFilter(getAudioFilterEnable().isSelected());
         config.setAudioALC(getALCEnable().isSelected());
         config.setCtcssFineResolution(getCtcssFineResolutionEnable().isSelected());
+
+        config.setCallHoldMilliseconds((int)Math.round(getCallHoldSpinner().getValue() * 1000.0));
 
         config.setDeemphasis(getDeemphasisCombo().getValue());
 

@@ -88,6 +88,20 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
     private boolean mMute = true;
 
     /**
+     * While a call is held, a short piece of silence is sent this often.  Audio playback abandons a call that has no
+     * new audio for one second.
+     */
+    private static final int HOLD_KEEP_ALIVE_INTERVAL_MILLISECONDS = 500;
+    private static final int HOLD_KEEP_ALIVE_SAMPLES = 160; //20 milliseconds
+    private static final int SILENCE_BUFFER_SAMPLES = 800; //100 milliseconds
+    private final int mCallHoldMilliseconds;
+    private double mDemodulatedSampleRate;
+    private boolean mCallActive = false;
+    private boolean mCallHeld = false;
+    private long mHeldSampleCount;
+    private long mHeldSilenceSampleCount;
+
+    /**
      * Constructs an instance
      *
      * @param config to setup the NBFM decoder and noise squelch control.
@@ -98,6 +112,7 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
 
         //Save channel bandwidth to setup channel baseband filter.
         mChannelBandwidth = config.getBandwidth().getValue();
+        mCallHoldMilliseconds = config.getCallHoldMilliseconds();
         mNoiseSquelch = new NoiseSquelch(config.getSquelchNoiseOpenThreshold(), config.getSquelchNoiseCloseThreshold(),
                 config.getSquelchHysteresisOpenThreshold(), config.getSquelchHysteresisCloseThreshold());
 
@@ -282,7 +297,11 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
     public void reset() {}
 
     @Override
-    public void start() {}
+    public void start()
+    {
+        mCallActive = false;
+        mCallHeld = false;
+    }
 
     @Override
     public void stop()  {}
@@ -348,6 +367,12 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
         float[] filteredQ = mBasebandFilterSkipped ? decimatedQ : mQBasebandFilter.filter(decimatedQ);
 
         float[] demodulated = mDemodulator.demodulate(filteredI, filteredQ);
+
+        if(mCallHeld)
+        {
+            mHeldSampleCount += demodulated.length;
+        }
+
         /**
          * The following call completes a series of tasks:
          *  - determines noise squelch states
@@ -357,12 +382,103 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
          */
         mNoiseSquelch.process(demodulated);
 
+        if(mCallHeld)
+        {
+            continueHold();
+        }
+
         //Once we process the sample buffer, if the ending state is squelch closed, update the decoder state that we
         // are idle.
-        if(mNoiseSquelch.isSquelched())
+        if(!mCallHeld && mNoiseSquelch.isSquelched())
         {
             notifyIdle();
         }
+    }
+
+    /**
+     * Keeps a held call open, or ends it once the hold time is over.
+     */
+    private void continueHold()
+    {
+        double heldMilliseconds = mHeldSampleCount * 1000.0 / mDemodulatedSampleRate;
+
+        if(heldMilliseconds >= mCallHoldMilliseconds)
+        {
+            mCallHeld = false;
+            mCallActive = false;
+            broadcast(new DecoderStateEvent(this, DecoderStateEvent.Event.END, State.CALL, 0));
+            return;
+        }
+
+        broadcast(new DecoderStateEvent(this, DecoderStateEvent.Event.CONTINUATION, State.CALL, 0));
+
+        long keepAlivesDue = (long)(heldMilliseconds / HOLD_KEEP_ALIVE_INTERVAL_MILLISECONDS);
+
+        if(mHeldSilenceSampleCount < keepAlivesDue * HOLD_KEEP_ALIVE_SAMPLES)
+        {
+            broadcastSilence(HOLD_KEEP_ALIVE_SAMPLES);
+        }
+    }
+
+    /**
+     * Resumes a held call.  The rest of the break is added as silence so that the recording keeps its timing.  A call
+     * that ends without resuming doesn't get that silence.
+     */
+    private void resumeHeldCall()
+    {
+        mCallHeld = false;
+        long breakSamples = Math.round(mHeldSampleCount * DEMODULATED_AUDIO_SAMPLE_RATE / mDemodulatedSampleRate);
+
+        while(mHeldSilenceSampleCount < breakSamples)
+        {
+            broadcastSilence((int)Math.min(SILENCE_BUFFER_SAMPLES, breakSamples - mHeldSilenceSampleCount));
+        }
+    }
+
+    /**
+     * Broadcasts silence for a held call.
+     */
+    private void broadcastSilence(int samples)
+    {
+        mHeldSilenceSampleCount += samples;
+        broadcast(new float[samples]);
+    }
+
+    /**
+     * Broadcasts a call state event from the noise squelch or a CTCSS/DCS detector, applying the call hold time.
+     */
+    private void notifyCall(DecoderStateEvent.Event event)
+    {
+        if(mCallHoldMilliseconds > 0)
+        {
+            if(event == DecoderStateEvent.Event.END)
+            {
+                if(mCallHeld)
+                {
+                    return;
+                }
+
+                if(mCallActive)
+                {
+                    mCallHeld = true;
+                    mHeldSampleCount = 0;
+                    mHeldSilenceSampleCount = 0;
+                    return;
+                }
+            }
+            else
+            {
+                mCallActive = true;
+
+                if(mCallHeld)
+                {
+                    resumeHeldCall();
+                    event = DecoderStateEvent.Event.CONTINUATION;
+                }
+            }
+        }
+
+        broadcast(new DecoderStateEvent(this, event, State.CALL, 0));
     }
 
     /**
@@ -370,7 +486,7 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
      */
     private void notifyCallStart()
     {
-        broadcast(new DecoderStateEvent(this, DecoderStateEvent.Event.START, State.CALL, 0));
+        notifyCall(DecoderStateEvent.Event.START);
     }
 
     /**
@@ -378,7 +494,7 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
      */
     private void notifyCallContinuation()
     {
-        broadcast(new DecoderStateEvent(this, DecoderStateEvent.Event.CONTINUATION, State.CALL, 0));
+        notifyCall(DecoderStateEvent.Event.CONTINUATION);
     }
 
     /**
@@ -386,7 +502,7 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
      */
     private void notifyCallEnd()
     {
-        broadcast(new DecoderStateEvent(this, DecoderStateEvent.Event.END, State.CALL, 0));
+        notifyCall(DecoderStateEvent.Event.END);
     }
 
     /**
@@ -491,6 +607,7 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
             throw new IllegalStateException(getDecoderType().name() + " demodulator with channel bandwidth [" + mChannelBandwidth + "] requires a channel sample rate of [" + (2.0 * mChannelBandwidth + "] - sample rate of [" + decimatedSampleRate + "] is not supported"));
         }
 
+        mDemodulatedSampleRate = decimatedSampleRate;
         float[] coefficients = ChannelFilterDesigner.design(decimatedSampleRate, mChannelBandwidth);
 
         mNoiseSquelch.setSampleRate(decimatedSampleRate, coefficients);
@@ -527,7 +644,7 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
                     if(ctcssMessage.getCallEvent() != null)
                     {
                         // handles START, CONTINUATION, END.
-                        broadcast(new DecoderStateEvent(this, ctcssMessage.getCallEvent(), State.CALL, 0));
+                        notifyCall(ctcssMessage.getCallEvent());
                     }
                     mMute = ctcssMessage.getMutedStatus();
                 }
@@ -546,7 +663,7 @@ public class NBFMDecoder extends SquelchControlDecoder implements ISourceEventLi
                     if (dcsMessage.getCallEvent() != null)
                     {
                         // handles START, CONTINUATION, END.
-                        broadcast(new DecoderStateEvent(this, dcsMessage.getCallEvent(), State.CALL, 0));
+                        notifyCall(dcsMessage.getCallEvent());
                     }
                     mMute = dcsMessage.getMutedStatus();
                 }
